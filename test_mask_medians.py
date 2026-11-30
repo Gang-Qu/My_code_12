@@ -23,7 +23,7 @@ class MaskMediansTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             result = root / 'test'
-            masks = root / 'masks' / '7'
+            masks = root / 'masks'
             masks.mkdir(parents=True)
             gt_dir = root/'gt'
             gt_dir.mkdir()
@@ -34,14 +34,22 @@ class MaskMediansTest(unittest.TestCase):
             g = dict(source_hw=[6,8], resized_hw=[6,8], crop_origin_yx=[1,2], hw=[4,4])
             c = dict(SETTINGS, expected_hw=[4,4], center_crop_hw=[4,4], depth_scale=.01)
             save_result(result, '0002_007', grey[1:5,2:6], gt[1:5,2:6]+.1, g, c, gt[1:5,2:6])
+            tifffile.imwrite(gt_dir/'008.tif', (gt * 100).round().astype(np.uint16))
+            save_result(result, '0003_008', grey[1:5,2:6], gt[1:5,2:6]+.1, g, c, gt[1:5,2:6])
             (result/'metrics.json').write_text(json.dumps(dict(evaluation=dict(config=c))))
             Image.fromarray(np.ones((3, 4), np.uint8)).save(masks/'12.png')
             Image.fromarray(np.zeros((6, 8), np.uint8)).save(masks/'2.png')
+            Image.fromarray(np.ones((3, 4), np.uint8)).save(masks/'object_A.TIF')
+            (masks/'7').mkdir()
+            Image.fromarray(np.zeros((6, 8), np.uint8)).save(masks/'7'/'99.png')
+            (masks/'notes.txt').write_text('Not an image')
             run(dict(CONFIG, test_input=str(result), mask_root=str(root/'masks'), gt_input=str(gt_dir),
                      output=str(root/'out')))
             out = root/'out'/'0002_007'
             rows = json.loads((out/'medians.json').read_text())['masks']
-            self.assertEqual([r['mask_id'] for r in rows], ['2','12'])
+            self.assertEqual([r['mask_id'] for r in rows], ['2','12','object_A'])
+            second = json.loads((root/'out'/'0003_008'/'medians.json').read_text())
+            self.assertEqual([r['mask_id'] for r in second['masks']], ['2','12','object_A'])
             self.assertEqual(rows[0]['compared_pixels'], 0)
             self.assertIsNone(rows[0]['prediction'])
             row = rows[1]
@@ -112,3 +120,37 @@ class MaskMediansTest(unittest.TestCase):
             approx = json.loads(report.read_text())
             self.assertTrue(approx['prediction_is_png_estimate'])
             self.assertGreater(approx['masks'][0]['png_endpoint_pixels'], 0)
+
+    def test_both_resize_to_expected_before_off_center_mask_is_cropped(self):
+        from mask_medians import CONFIG, run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            masks = root/'masks'
+            masks.mkdir()
+            mask = np.zeros((3, 5), np.uint8)
+            mask[1, 1] = 255
+            Image.fromarray(mask).save(masks/'region.png')
+            Image.fromarray(mask).save(masks/'region.bmp')
+
+            # The 3x5 mask doubles to 6x10. After the 3x5 crop at (1,2)
+            # the foreground is rows 1,2 and columns 0,1.
+            grid_gt = (100 + np.arange(60)).reshape(6, 10).astype(np.uint16)
+            gt_file = root/'truth.tif'
+            tifffile.imwrite(gt_file, grid_gt.repeat(2, axis=0).repeat(2, axis=1))
+            target = grid_gt[1:4, 2:7].astype(np.float32) / 100
+            c = dict(SETTINGS, expected_hw=[6,10], center_crop_hw=[3,5], depth_scale=.01)
+            geometry = dict(source_hw=[12,20], resized_hw=[6,10], crop_origin_yx=[1,2], hw=[3,5])
+            save_result(root, '0000_42', target/2, target, geometry, c, target)
+            (root/'metrics.json').write_text(json.dumps(dict(evaluation=dict(config=c))))
+            run(dict(CONFIG, test_input=str(root/'0000_42.npz'), mask_root=str(masks),
+                     gt_input=str(gt_file), output=str(root/'out')))
+            report = json.loads((root/'out'/'0000_42'/'medians.json').read_text())
+            self.assertEqual(report['geometry']['crop_origin_yx'], [1,2])
+            self.assertEqual([r['mask_id'] for r in report['masks']], ['region.bmp','region.png'])
+            for row in report['masks']:
+                self.assertEqual(row['mask_pixels'], 4)
+                self.assertEqual(row['compared_pixels'], 4)
+                # GT values 1.22, 1.23, 1.32, 1.33 directly from the 12x20 source.
+                self.assertAlmostEqual(row['gt']['median_m'], 1.275)
+                self.assertEqual(row['gt']['point_yx'], [1,1])
+                self.assertAlmostEqual(row['median_delta_m'], 0, places=6)

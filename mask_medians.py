@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from data import EXT, center_region, measurement, resize_measurement
+from data import EXT, center_region, image_files, measurement, resize_measurement
 from evaluate_masks import depth_image, resize_gt, resized_mask
 from outputs import PREVIEW_TOP, read_test_panels
 from settings import SETTINGS
@@ -17,8 +17,7 @@ from settings import SETTINGS
 # 在此修改参数后直接运行 python mask_medians.py。尺寸和深度单位优先读该轮 metrics.json。
 CONFIG = dict(
     test_input='output/run/test/epoch001',  # 整轮目录，或一帧 PNG / NPZ / *_depth_m.tiff
-    mask_root='data/masks',                # 例：data/masks/007/{1,2,10}.png
-    mask_group_by='source',                # 'source' 对应原图名；'test_index' 对应测试输出序号
+    mask_root='data/masks',                # 此目录下每张图都是一个 mask，同一组用于所有选定测试帧
     gt_input=None,                         # 原始全视场真值目录或单帧文件；None 读取 val_depth
     measurement_input=None,                # 原始全视场灰度图目录或单帧文件；None 尝试 val_y
     output='output/mask_medians',
@@ -31,32 +30,21 @@ def numeric_key(stem):
     return str(int(stem)) if stem.isdecimal() else stem
 
 
-def match_path(folder, stem, *, directories=False):
+def match_path(folder, stem):
     folder = Path(folder)
     if not folder.is_dir():
         return None
-    matches = [p for p in folder.iterdir() if
-               (p.is_dir() if directories else p.is_file() and p.suffix.lower() in EXT)
-               and numeric_key(p.name if directories else p.stem) == numeric_key(stem)]
+    matches = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXT
+               and numeric_key(p.stem) == numeric_key(stem)]
     if len(matches) > 1:
         raise ValueError(f'{folder}: ambiguous matches for {stem}: {matches}')
     return next(iter(matches), None)
 
 
-def numbered_masks(root, key, single):
-    group = match_path(root, key, directories=True)
-    if group is None and not single:
-        mask = match_path(root, key)
-        if mask:
-            return [mask]
-    folder = group or root
-    paths = ([p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXT
-              and p.stem.isdecimal()] if group or single else [])
-    if not paths:
-        raise ValueError(f'{root}: no numeric masks for frame {key}')
-    if len({int(p.stem) for p in paths}) != len(paths):
-        raise ValueError(f'{folder}: duplicate numeric mask IDs')
-    return sorted(paths, key=lambda p: int(p.stem))
+def mask_images(folder):
+    readable = {ext for ext, fmt in Image.registered_extensions().items() if fmt in Image.OPEN}
+    paths = image_files(folder, extensions=readable)
+    return sorted(paths, key=lambda p: (0, int(p.stem)) if p.stem.isdecimal() else (1, p.name.casefold()))
 
 
 def original(input_path, default, stem, single):
@@ -244,6 +232,7 @@ def compare_frame(base, source_stem, masks, c, options, single):
     kernel = np.ones((2*width+1, 2*width+1), np.uint8)
     font_size = max(13, min(44, gt.shape[1]//85))
     font = font_for(font_size)
+    distinct_stems = len({path.stem for path in masks}) == len(masks)
     for i, mask_path in enumerate(masks):
         mask = resized_mask(mask_path, grid)[region]
         eroded = cv2.erode(mask.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -255,7 +244,8 @@ def compare_frame(base, source_stem, masks, c, options, single):
         p, g = median_point(pred, selected), median_point(gt, selected)
         n = int(mask.sum())
         covered = int(np.count_nonzero(mask & coverage))
-        row = dict(mask_id=mask_path.stem, mask_file=str(mask_path), color_rgb=color, mask_pixels=n,
+        mask_id = mask_path.stem if distinct_stems else mask_path.name
+        row = dict(mask_id=mask_id, mask_file=str(mask_path), color_rgb=color, mask_pixels=n,
                    covered_pixels=covered, coverage_fraction=covered/n if n else None,
                    compared_pixels=int(selected.sum()), prediction=p, gt=g,
                    median_delta_m=None, abs_median_delta_m=None, relative_median_error_pct=None)
@@ -327,17 +317,14 @@ def run(options):
     if not (0 <= c['depth_min'] < c['depth_max'] and np.isfinite(c['depth_max'])
             and np.isfinite(c['depth_scale']) and c['depth_scale'] > 0):
         raise ValueError('Check depth_min, depth_max and depth_scale in the test configuration')
-    if options['mask_group_by'] not in ('source','test_index'):
-        raise ValueError("mask_group_by must be 'source' or 'test_index'")
     if not np.isfinite(options['pred_tiff_scale']) or options['pred_tiff_scale'] <= 0:
         raise ValueError('pred_tiff_scale must be positive')
+    masks = mask_images(options['mask_root'])
     for base in frames:
         index, sep, stem = base.name.partition('_')
         if not sep or not index.isdecimal():
             stem = base.name
-        key = stem if options['mask_group_by']=='source' else index
-        paths = numbered_masks(Path(options['mask_root']), key, single)
-        print(compare_frame(base, stem, paths, c, options, single), flush=True)
+        print(compare_frame(base, stem, masks, c, options, single), flush=True)
 
 
 if __name__ == '__main__':
