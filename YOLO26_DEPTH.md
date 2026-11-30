@@ -14,10 +14,23 @@ inference_checkpoint=None,                  # 测试和实拍直接使用所选�
 - **训练**运行 `python train.py`。加载当前尺寸的本地权重，通过现有固定或可学习掩码重建整图，再计算米制损失。旧的预处理数据也可用于相同采样配置。直接读取原图时保留 `training_input='raw'`。
 - **测试和实拍**分别运行 `python evaluate.py`、`python reconstruct_real.py`。要使用微调结果，在 `inference_checkpoint` 填入本仓库生成的 `epoch_XXX.pt`，模型类型、n/s、标定、掩码和中心裁剪均从中恢复，此时无需原始官方权重。没有后端字段的旧训练文件按 DA 回放。
 - **继续微调**时，将 `checkpoint` 指向已有训练文件，`yolo_weight_priority=False` 让已训练的张量优先。若只用训练文件初始化，将当前尺寸对应的 `yolo_n_weights` 或 `yolo_s_weights` 设为 `None`。同名同形状张量的加载来源记录在 `weight_load.json`。
-- **冻结与显存**沿用 `lr_encoder`、`lr_decoder` 和 `freeze_encoder`。YOLO 的解码器参数组包括特征融合层和深度头。`freeze_yolo=True` 可配合可训练的整合器、位置先验或掩码。YOLO 的 BatchNorm 使用预训练运行统计，未冻结层的仿射参数照常更新。原尺寸全帧训练若显存紧张，可设 `checkpoint_yolo_activations=True`。[训练循环](train.py)
+- **显存与 BatchNorm**。原尺寸全帧训练若显存紧张，可设 `checkpoint_yolo_activations=True`。YOLO 的 BatchNorm 使用预训练运行统计，未冻结层的仿射参数照常更新。[训练循环](train.py)
 - **位置先验**由 `use_coordinate_prior` 控制。YOLO 将原图归一化行列坐标通过零初始化的 1×1 卷积投影为三通道残差，加到灰度输入上。DA 保留 patch token 坐标投影。`use_refiner` 控制两种后端共用的整图整合器。[模型实现](model.py)
 
 两份官方发布权重均已通过 CPU FP32 验证。在相同的 107×119 合成子图上，nano 和 small 的评估态输出与官方模型逐点相同。两种尺寸均完成一次合成 TIFF 数据的训练、每轮测试和实拍流程，独立加载训练 checkpoint 后导出的米制深度与该轮输出逐点相同。另用 3672×5496 合成帧分别验证全幅推理，两个模型均输出 20,181,312 个有限正深度值。真实数据的 3% 准确率及 CUDA 耗时仍需在目标设备测量。
+
+## YOLO 训练使用哪个学习率
+
+**只把默认配置的 `depth_backend` 改为 `'yolo'` 时，骨干网络用 `lr_encoder=1e-6`，多尺度特征融合层和深度头用 `lr_decoder=5e-6`。** nano 和 small 共用这套设置。训练入口按参数组创建 AdamW，学习率在各个 epoch 保持固定。[默认值](settings.py) · [优化器参数组](train.py)
+
+| 参数 | 默认值 | 哪些参数会更新 |
+|---|---:|---|
+| `lr_encoder` | `1e-6` | YOLO 骨干，要求 `freeze_encoder=False` 且 `freeze_yolo=False` |
+| `lr_decoder` | `5e-6` | YOLO 多尺度特征融合层和深度头，要求 `freeze_yolo=False` |
+| `lr_extra` | `1e-5` | `use_coordinate_prior=True` 时的坐标投影，以及 `use_refiner=True` 时的整图整合器 |
+| `lr_mask` | `1e-3` | `phase_mask_mode='learned'` 时的采样掩码参数 |
+
+如果**只想训练整图整合器**，设置 `freeze_yolo=True`、`use_refiner=True`、`use_coordinate_prior=False` 和 `phase_mask_mode='fixed'`，此时**只有 `lr_extra` 生效**。如果只冻结骨干，设 `freeze_encoder=True`、`freeze_yolo=False`，YOLO 的融合层和深度头继续使用 `lr_decoder`。另一个设置 `lr_calibration` 专用于 DA 相对深度分支。YOLO 的米制标定系数随权重保存为固定值。[冻结逻辑](model.py) · [YOLO 标定实现](yolo_depth.py)
 
 ## 大图如何通过模型
 
