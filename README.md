@@ -295,6 +295,35 @@ output = "output/mask_eval"
 - **计算误差。** 测试 PNG 经过颜色量化，超出显示范围的深度也会饱和。脚本自动查找测试 PNG 旁边的同名 NPZ，从 `gt_m` 与 `depth_m` 读取米制深度，先核对它们与两个面板的高宽，再计算 MAE、RMSE 和相对误差 ≤3% 的准确度。此时图片和误差图在 `output/帧名/mask文件名/`，统计在 `output/帧名/metrics.json`。有效 GT 范围和误差图的显示上限仍在 `CONFIG` 中设置。仅有 PNG 时，`png_only/metrics.json` 记录尺寸和缺少米制数据的状态。
 - **汇总。** 在 `metrics.json` 的 `per_mask` 查看每张 mask 的指标和命中数。`mean_over_masks` 对各非空 mask 的指标等权求均值；`union_unique_pixels` 对所有 mask 的并集计算一次，每个有效像素只计一次；`pooled_with_repeats` 按每张 mask 的有效像素数加权，重叠像素按出现次数计入。
 
+## 用分割 mask 比较区域深度中位数
+
+在 `mask_medians.py` 顶部填写路径，运行 `python mask_medians.py`。脚本读取已有测试结果，无需加载 DA 或 YOLO。下面的配置处理一轮测试中的所有导出帧。[分析脚本](mask_medians.py)
+
+```python
+# 修改 CONFIG 内的对应字段
+test_input='output/本次运行/test/epoch001',
+mask_root='data/masks',
+gt_input='data/val/depth',                  # 原始、未裁剪的真值
+measurement_input='data/val/measurement',  # 有同帧测试灰度时也可用 None
+output='output/mask_medians',
+```
+
+例如，测试文件 `0002_007.png` 对应原图 `007`，原始真值可为 `007.tif`，分割文件放在 `data/masks/007/1.png`、`2.png`、`10.png`。物体按数字序号排列，非零像素为前景。若 mask 文件夹按测试导出序号 `0002` 命名，设 `mask_group_by='test_index'`。处理单幅图时也可将 `test_input` 设为该 PNG、NPZ 或 `*_depth_m.tiff`，将 `mask_root` 直接指向这一幅图的数字 mask 文件夹。批量模式也支持每帧一张 mask 平铺在同一目录，文件名对应所选帧编号。
+
+**对齐规则。** 脚本优先读取该轮 `metrics.json` 中的 `expected_hw`、`center_crop_hw`、`depth_scale` 和有效深度范围，缺失整份文件时使用当前 `settings.py`。所有原始 mask 和真值先按最近邻缩放至预期尺寸，再以同一个图像中心裁剪。实拍或测试若使用过“原尺寸直接裁剪”，即使面板宽高一样，两种裁剪的视野也可能不同。脚本按记录的测试裁剪原点将已有预测最近邻映射至目标网格，预测面板中超出原测试视野的部分显示为黑色。每个 mask 分别记录裁剪后的总像素数、预测覆盖数和实际比较数；中位数只统计两幅深度图共同可比较的像素。若要比较整个 mask，需要导出覆盖该区域的重建。缺少测试几何记录时，用原灰度图和本轮配置恢复；也可在 `source_hw` 填写原灰度图的高、宽。
+
+**深度来源。** 重建优先使用同帧 NPZ 中的 `depth_m`，其次使用同名 `*_depth_m.tiff`。米制 TIFF 的 `pred_tiff_scale=1.0`，若自有 16 位 TIFF 每单位代表 1 mm，则设为 `0.001`。只有测试拼图 PNG 时，脚本按仓库色标还原**近似**重建深度，图和 JSON 均会标注估计来源，`png_endpoint_pixels` 记录可能发生显示截断的像素数。PNG 中已饱和的深度无法还原。真值中位数始终来自原始数值深度文件。
+
+每帧输出位于 `output/mask_medians/测试文件名/`。
+
+- `prediction_gt.png` 保存描边后的重建和真值双图。十字标出重建中位数的代表像素，圆圈标出真值中位数的代表像素。
+- `gray_prediction_gt.png` 在左侧增加灰度分割图，并在灰度图上叠加两种点位。两张结果图的下方均列出各 mask 的米制中位数、差值（重建减真值）以及比较像素数。
+- `medians.json` 保存各 mask 的中位数、点上的实际深度、带符号差、绝对差和相对误差百分比。坐标采用从 0 开始的 `[行, 列]`，分别给出裁剪坐标、缩放后整图坐标、可确定时的原灰度图坐标，以及重建点在原测试面板中的坐标。偶数个像素的中位数取中间两值的平均；代表点选取深度最接近中位数、且最靠近有效区域质心的像素，仍并列时按行列顺序选择。空区域记录为 `null`。
+
+下图为合成数据示例。
+
+![三个数字 mask 的轮廓、重建中位数十字、真值中位数圆圈和逐区域深度差](examples/mask_medians.png)
+
 ## 结果与验证范围
 
 训练预览保存回填后的整图。测试和实拍导出 PNG、米制 TIFF 及 NPZ。每轮测试目录有 `metrics.json` 和 `depth_bins.png`。按真值每 0.1 m 分箱，报告每箱有效像素比例和箱内 `abs(pred−gt)/gt ≤ 0.03` 的比例，总体指标按有效像素汇总。实验对照可固定数据、权重和种子，分别训练上表四种配置。

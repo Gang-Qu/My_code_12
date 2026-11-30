@@ -1,0 +1,114 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import tifffile
+from PIL import Image
+
+from outputs import save_result
+from settings import SETTINGS
+
+
+class MaskMediansTest(unittest.TestCase):
+    def test_even_median_and_point_are_distinct(self):
+        from mask_medians import median_point
+        values = np.array([[4, 3], [8, 2]], np.float32)
+        item = median_point(values, np.ones((2, 2), bool))
+        self.assertEqual(item, dict(median_m=3.5, point_yx=[0, 0], point_depth_m=4.0))
+
+    def test_different_views_with_equal_crop_shapes(self):
+        from mask_medians import CONFIG, run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = root / 'test'
+            masks = root / 'masks' / '7'
+            masks.mkdir(parents=True)
+            gt_dir = root/'gt'
+            gt_dir.mkdir()
+            source = np.arange(48, dtype=np.float32).reshape(6, 8)
+            grey = source / 48
+            gt = 1 + source / 100
+            tifffile.imwrite(gt_dir/'007.tif', (gt * 100).round().astype(np.uint16))
+            g = dict(source_hw=[6,8], resized_hw=[6,8], crop_origin_yx=[1,2], hw=[4,4])
+            c = dict(SETTINGS, expected_hw=[4,4], center_crop_hw=[4,4], depth_scale=.01)
+            save_result(result, '0002_007', grey[1:5,2:6], gt[1:5,2:6]+.1, g, c, gt[1:5,2:6])
+            (result/'metrics.json').write_text(json.dumps(dict(evaluation=dict(config=c))))
+            Image.fromarray(np.ones((3, 4), np.uint8)).save(masks/'12.png')
+            Image.fromarray(np.zeros((6, 8), np.uint8)).save(masks/'2.png')
+            run(dict(CONFIG, test_input=str(result), mask_root=str(root/'masks'), gt_input=str(gt_dir),
+                     output=str(root/'out')))
+            out = root/'out'/'0002_007'
+            rows = json.loads((out/'medians.json').read_text())['masks']
+            self.assertEqual([r['mask_id'] for r in rows], ['2','12'])
+            self.assertEqual(rows[0]['compared_pixels'], 0)
+            self.assertIsNone(rows[0]['prediction'])
+            row = rows[1]
+            self.assertEqual((row['mask_pixels'], row['covered_pixels'], row['compared_pixels']), (16,4,4))
+            self.assertAlmostEqual(row['median_delta_m'], .1, places=5)
+            for which in ('prediction','gt'):
+                self.assertIn(row[which]['point_yx'][0], [1,2])
+                self.assertIn(row[which]['point_yx'][1], [1,2])
+            self.assertTrue((out/'gray_prediction_gt.png').is_file())
+            self.assertTrue((out/'prediction_gt.png').is_file())
+
+    def test_png_input_integer_tiff_and_png_only_fallback(self):
+        from mask_medians import CONFIG, run
+        from evaluate_masks import resize_gt
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mask_dir = root/'one_group'
+            mask_dir.mkdir()
+            mask = np.zeros((10, 14), np.uint8)
+            mask[2:8, 2:10] = 255
+            Image.fromarray(mask).save(mask_dir/'5.png')
+            gt = (np.arange(35).reshape(5, 7) + 1000).astype(np.uint16)
+            gt_path = root/'truth.tiff'
+            tifffile.imwrite(gt_path, gt)
+            raw_gray = np.arange(140, dtype=np.uint8).reshape(10, 14)
+            gray_path = root/'input.png'
+            Image.fromarray(raw_gray).save(gray_path)
+            grid, hw = (9, 13), (7, 11)
+            region = np.s_[1:8, 1:12]
+            c = dict(SETTINGS, expected_hw=grid, center_crop_hw=hw, depth_scale=.001,
+                     resize_before_inference_crop=True)
+            gt_view = resize_gt(gt,grid)[region].astype(np.float32)*.001
+            measured = np.flip(gt_view,axis=1).copy()+.3
+            measured[3:6, 4:8] = 7.
+            selected = resize_gt(mask, grid)[region] > 0
+            result = root/'test'
+            base = result/'0000_17'
+            png = base.with_suffix('.png')
+            save_result(result, base.name, np.zeros(hw,np.float32), measured, {}, c, gt_view)
+            base.with_suffix('.npz').unlink()
+            tiff = result/(base.name+'_depth_m.tiff')
+            integer = np.rint(measured*1000).astype(np.uint16)
+            tifffile.imwrite(tiff, integer)
+            (result/'metrics.json').write_text(json.dumps(dict(evaluation=dict(config=c))))
+            options = dict(CONFIG, test_input=str(png), mask_root=str(mask_dir), gt_input=str(gt_path),
+                           measurement_input=str(gray_path), pred_tiff_scale=.001, output=str(root/'out'))
+            report = root/'out'/base.name/'medians.json'
+            run(options)
+            exact = json.loads(report.read_text())
+            row = exact['masks'][0]
+            self.assertFalse(exact['prediction_is_png_estimate'])
+            self.assertEqual(exact['geometry']['crop_origin_yx'], [1,1])
+            self.assertEqual(row['compared_pixels'], int(selected.sum()))
+            self.assertAlmostEqual(row['gt']['median_m'], np.median(gt_view[selected]),places=6)
+            self.assertAlmostEqual(row['prediction']['median_m'], np.median(integer[selected])*.001,places=6)
+            for field, array in [('gt',gt_view),('prediction',integer*.001)]:
+                y,x = row[field]['point_yx']
+                self.assertTrue(selected[y,x])
+                self.assertAlmostEqual(row[field]['point_depth_m'],array[y,x],places=6)
+                self.assertEqual(row[field]['point_resized_yx'],[y+1,x+1])
+            hidden = root/'preview.png'
+            png.rename(hidden)
+            run(dict(options, test_input=str(tiff)))
+            self.assertEqual(json.loads(report.read_text())['masks'], exact['masks'])
+            hidden.rename(png)
+            tiff.unlink()
+            run(options)
+            approx = json.loads(report.read_text())
+            self.assertTrue(approx['prediction_is_png_estimate'])
+            self.assertGreater(approx['masks'][0]['png_endpoint_pixels'], 0)
