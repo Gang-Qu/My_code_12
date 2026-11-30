@@ -31,7 +31,8 @@ class RelativeDATest(unittest.TestCase):
             optimizer.step()
             self.assertNotEqual(initial, model.calibration.bias.item())
             path = Path(tmp) / 'checkpoint.pt'
-            torch.save(dict(config=c, rule=sampling_rule(c), model=model.state_dict()), path)
+            legacy = {k: v for k, v in c.items() if k != 'depth_backend'}
+            torch.save(dict(config=legacy, rule=sampling_rule(c), model=model.state_dict()), path)
             Path(c['relative_da_weights']).unlink()
             restored, _ = load_checkpoint(path, 'cpu')
             torch.testing.assert_close(restored.forward_frame(frame), model.forward_frame(frame))
@@ -39,6 +40,7 @@ class RelativeDATest(unittest.TestCase):
     def test_missing_type_uses_legacy_metric(self):
         c = dict(SETTINGS)
         c.pop('da_model_type', None)
+        c.pop('depth_backend', None)
         model = DepthModel(c, load_pretrained=False)
         self.assertIsNone(model.calibration)
         self.assertIsInstance(model.da.depth_head.scratch.output_conv2[-1], torch.nn.Sigmoid)

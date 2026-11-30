@@ -24,7 +24,8 @@ from settings import SETTINGS
 
 def optimizer_for(net, c):
     groups = []
-    for module, lr in ((net.da.pretrained, c['lr_encoder']), (net.da.depth_head, c['lr_decoder']),
+    encoder, decoder = net.encoder_decoder()
+    for module, lr in ((encoder, c['lr_encoder']), (decoder, c['lr_decoder']),
                        (net.coord_embed, c['lr_extra']), (net.refiner, c['lr_extra'])):
         if module is not None:
             params = [p for p in module.parameters() if p.requires_grad]
@@ -37,7 +38,7 @@ def optimizer_for(net, c):
         if params:
             groups.append(dict(params=params, lr=c['lr_mask'], weight_decay=0.))
     if not groups:
-        raise ValueError('All weights frozen: unfreeze DA or enable a trainable optional module')
+        raise ValueError(f'All weights frozen: unfreeze {net.backend} or enable a trainable optional module')
     return torch.optim.AdamW(groups)
 
 
@@ -278,15 +279,11 @@ def train(c):
         print(f"加载 {key}: 匹配 {len(detail['loaded'])}，缺少 {len(detail['missing'])}，"
               f"额外 {len(detail['unexpected'])}，形状不同 {len(detail['shape_mismatch'])}，"
               f"不兼容 {len(detail['incompatible'])}。{report['sources'][key]}", flush=True)
-    print(f"DA 初始化来源：{report['final_da_source']}，逐项来源见 weight_load.json", flush=True)
+    print(f"{net.backend.upper()} 初始化来源：{report[f'final_{net.backend}_source']}，逐项来源见 weight_load.json", flush=True)
     opt = optimizer_for(net, c)
     amp, dtype, scaler = make_amp(c, device)
     for epoch in range(1, c['epochs'] + 1):
         net.train()
-        if c['freeze_da']:
-            net.da.eval()
-        elif c['freeze_encoder']:
-            net.da.pretrained.eval()
         empty_indices = set()
         step = 0
         order = torch.randperm(len(rows)).tolist()
@@ -344,14 +341,21 @@ def train(c):
                 n = a*b
                 ph, pw = (hw[0]+b-1)//b, (hw[1]+a-1)//a
                 chunk = c['batch_size']
+                chunks = (n + chunk - 1) // chunk
                 record = dict(epoch=epoch, step=step, hw=hw, phase_grid_xy=net.grid_xy,
-                              parts=n, part_hw=[ph, pw], spatial_tokens_per_part=((ph+13)//14)*((pw+13)//14),
-                              batch_size=chunk, da_chunks=(n + chunk - 1)//chunk, encoder=c['encoder'],
-                              freeze_da=c['freeze_da'], freeze_encoder=c['freeze_encoder'],
+                              parts=n, part_hw=[ph, pw], depth_backend=net.backend,
+                              batch_size=chunk, model_chunks=chunks, freeze_encoder=c['freeze_encoder'],
                               phase_mask_mode=c['phase_mask_mode'], use_refiner=c['use_refiner'],
-                              device=str(device), amp=amp, checkpoint_da_activations=net.checkpoint_activations,
+                              device=str(device), amp=amp,
                               prefetch=c.get('train_prefetch', False), seconds=timer.times,
                               total_s=sum(timer.times.values()))
+                record[f'freeze_{net.backend}'] = net.freeze_depth
+                record[f'checkpoint_{net.backend}_activations'] = net.checkpoint_activations
+                if net.backend == 'da':
+                    record.update(encoder=c['encoder'], da_chunks=chunks,
+                                  spatial_tokens_per_part=((ph+13)//14)*((pw+13)//14))
+                else:
+                    record['yolo_size'] = c['yolo_size']
                 if device.type == 'cuda':
                     record.update(gpu=torch.cuda.get_device_name(device),
                                   device_total_mib=torch.cuda.get_device_properties(device).total_memory/2**20,

@@ -1,6 +1,23 @@
-# YOLO26-Depth 能否处理 3672×5496 的测量图？
+# 使用 YOLO26-Depth 重建 3672×5496 的测量图
 
-**可以。** 用官方 `yolo26n-depth.pt` 替换子图预测器后，验证原型从 70 张互补子图重建出一张 **3672×5496** 深度图，20,181,312 个像素均得到有限正值。相同设置下，合成整帧的首次 CPU 训练更新耗时从 DA 的 **108.57 秒**降至 YOLO 的 **25.98 秒**。因此值得把 nano 作为可选分支实测。当前仓库运行入口仍按 DA 构建模型，单改 `da_weights` 或打开宽松加载无法完成切换。[当前模型](model.py) · [Ultralytics 官方深度任务与权重](https://docs.ultralytics.com/tasks/depth/)
+训练、测试和实拍支持 YOLO26n-Depth、YOLO26s-Depth 和原有 DA。安装 `requirements-yolo.txt` 后，在 `settings.py` 的 `SETTINGS` 中修改对应条目。[设置](settings.py) · [YOLO 子图预测实现](yolo_depth.py)
+
+```python
+depth_backend='yolo',
+yolo_size='n',                              # small 改为 's'
+yolo_n_weights='weights/yolo26n-depth.pt',
+yolo_s_weights='weights/yolo26s-depth.pt',
+checkpoint=None,                            # 训练从所选官方权重开始
+inference_checkpoint=None,                  # 测试和实拍直接使用所选官方权重
+```
+
+- **训练**运行 `python train.py`。加载当前尺寸的本地权重，通过现有固定或可学习掩码重建整图，再计算米制损失。旧的预处理数据也可用于相同采样配置。直接读取原图时保留 `training_input='raw'`。
+- **测试和实拍**分别运行 `python evaluate.py`、`python reconstruct_real.py`。要使用微调结果，在 `inference_checkpoint` 填入本仓库生成的 `epoch_XXX.pt`，模型类型、n/s、标定、掩码和中心裁剪均从中恢复，此时无需原始官方权重。没有后端字段的旧训练文件按 DA 回放。
+- **继续微调**时，将 `checkpoint` 指向已有训练文件，`yolo_weight_priority=False` 让已训练的张量优先。若只用训练文件初始化，将当前尺寸对应的 `yolo_n_weights` 或 `yolo_s_weights` 设为 `None`。同名同形状张量的加载来源记录在 `weight_load.json`。
+- **冻结与显存**沿用 `lr_encoder`、`lr_decoder` 和 `freeze_encoder`。YOLO 的解码器参数组包括特征融合层和深度头。`freeze_yolo=True` 可配合可训练的整合器、位置先验或掩码。YOLO 的 BatchNorm 使用预训练运行统计，未冻结层的仿射参数照常更新。原尺寸全帧训练若显存紧张，可设 `checkpoint_yolo_activations=True`。[训练循环](train.py)
+- **位置先验**由 `use_coordinate_prior` 控制。YOLO 将原图归一化行列坐标通过零初始化的 1×1 卷积投影为三通道残差，加到灰度输入上。DA 保留 patch token 坐标投影。`use_refiner` 控制两种后端共用的整图整合器。[模型实现](model.py)
+
+两份官方发布权重均已通过 CPU FP32 验证。在相同的 107×119 合成子图上，nano 和 small 的评估态输出与官方模型逐点相同。两种尺寸均完成一次合成 TIFF 数据的训练、每轮测试和实拍流程，独立加载训练 checkpoint 后导出的米制深度与该轮输出逐点相同。另用 3672×5496 合成帧分别验证全幅推理，两个模型均输出 20,181,312 个有限正深度值。真实数据的 3% 准确率及 CUDA 耗时仍需在目标设备测量。
 
 ## 大图如何通过模型
 
@@ -8,7 +25,7 @@
 
 若需要训练、测试和实拍都处理全幅，原始数据可设 `expected_hw=None`、`center_crop_hw=None`。仓库默认训练裁剪为 1036×2072。上传原图给官方高层预测接口时，其默认处理路径会缩放输入，再将深度插值回原尺寸。细小深度边缘是否保留下来，取决于进入网络时的分辨率。这里计时使用原生采样间距的子图。[数据几何](data.py) · [官方预测实现](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/models/yolo/depth/predict.py)
 
-## 同尺寸实测
+## 接入前的原型耗时对照
 
 两模型在同一台 arm64 CPU 上顺序运行，PyTorch 2.14.1、FP32、2 个计算线程。输入为合成灰度测量，YOLO 使用官方 nano 深度权重和 Ultralytics 8.4.222，DA 使用仓库 metric ViT-S 的随机初始化和 SDPA。两者均关闭坐标先验与整图整合。计时使用内存中的数据及预先生成的固定坐标。
 
@@ -26,37 +43,7 @@
 
 **输入强度。** 仓库会按黑电平、白电平和增益将 TIFF 测量转成浮点强度。YOLO 分支可将同一张灰度子图扩展为三通道，按预训练输入约定使用 0–1 强度。32 位浮点 TIFF 若存相机计数，须按实际曝光标定设置 `white_level`，避免整幅饱和。已经归一化的输入可直接扩展通道，跳过 DA 专用的 ImageNet 均值、方差变换。[仓库输入转换](data.py) · [官方训练预处理](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/models/yolo/detect/train.py)
 
-**训练与推理的深度尺度。** 可反传的底层网络是 `YOLO(weights).model`。训练态返回字典，其中 `depth` 为原始正深度；评估态返回已标定张量。实测 nano 权重的 `cal_a=1`、`cal_b=-0.19384765625`，评估态会将相同原始深度乘 **0.8238**。若直接拿训练态字典算米制损失、再按官方评估态测试，两条路径的尺度差已经超过 3% 容限。原型在训练态先计算 `exp(cal_a × log(depth) + cal_b)`，评估态直接使用输出；固定相同特征并切换头部返回模式后，两者最大绝对差为 **2.38×10⁻⁷ m**。正式训练可将这两个标定系数随权重保存，在列入损失前统一尺度。[官方深度头](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/head.py#L857-L881)
-
-正式接入时，子图预测器、优化器参数组和测试/实拍的 checkpoint 加载应一起按模型类型选择；当前的 DA 冻结逻辑、14×14 坐标投影和权重优先级都依赖 DA 结构。固定掩码、整图回填、整图残差模块、有效像素筛选和米制评价可以复用。首个对照可只开启固定掩码和 YOLO 深度预测。[模型](model.py) · [训练入口](train.py) · [测试与实拍权重恢复](reconstruct_real.py)
-
-<details>
-<summary>验证原型中的子图预测接口（PyTorch）</summary>
-
-以下函数可放在 YOLO 分支的 `predict_parts` 中调用。一次加载底层网络，输入 `parts` 是已有取点流程产生的浮点张量，形状为 `[B,H,W]`。实测这份发布权重经高层接口载入后，6,355,617 个参数全部处于冻结状态；自定义训练循环要在构建优化器前打开目标层梯度。
-
-```python
-import torch.nn.functional as F
-from ultralytics import YOLO
-
-def predict_parts_yolo(core, parts):
-    h, w = parts.shape[-2:]
-    stride = int(core.stride.max())
-    padded = F.pad(parts[:, None], (0, -w % stride, 0, -h % stride))
-    rgb = padded.expand(-1, 3, -1, -1).contiguous()
-    depth = core(rgb)
-    if isinstance(depth, dict):
-        head = core.model[-1]
-        depth = (head.cal_a * depth["depth"].float().log() + head.cal_b).exp()
-    depth = F.interpolate(depth.float(), size=rgb.shape[-2:],
-                          mode="bilinear", align_corners=True)
-    return depth[:, 0, :h, :w]
-
-core = YOLO("weights/yolo26n-depth.pt", task="depth").model.float()
-core.requires_grad_(True).train()  # 全参数训练；推理时调用 core.eval()
-```
-
-</details>
+**训练与推理的深度尺度。** 可反传的底层网络是 `YOLO(weights).model`。训练态返回字典，其中 `depth` 为原始正深度；评估态返回已标定张量。实测 nano 权重的 `cal_a=1`、`cal_b=-0.19384765625`，评估态会将相同原始深度乘 **0.8238**。若直接拿训练态字典算米制损失、再按官方评估态测试，两条路径的尺度差已经超过 3% 容限。YOLO 分支在训练态先计算 `exp(cal_a × log(depth) + cal_b)`，评估态直接使用输出；固定相同特征并切换头部返回模式后，两者最大绝对差为 **2.38×10⁻⁷ m**。训练 checkpoint 同时保存这两个系数。[官方深度头](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/head.py#L857-L881)
 
 ## 是否值得替换 DA
 

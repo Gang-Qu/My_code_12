@@ -1,6 +1,16 @@
-# My_code_12 · 在线采样与可学习掩码的 DA 米制深度重建
+# My_code_12 · DA 与 YOLO26-Depth 大图米制深度重建
 
-输入一幅测量大图，输出同一坐标系的一幅米制深度图。主网络沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。坐标先验和整图整合默认均关闭，可以独立开启。
+输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。坐标先验和整图整合默认均关闭，可以独立开启。
+
+## 在 settings.py 切换 DA 与 YOLO26-Depth
+
+| 使用的模型 | `depth_backend` | 需设置的权重 |
+|---|---|---|
+| Depth Anything V2（默认） | `'da'` | 依下节设置 metric 或 relative 权重 |
+| YOLO26n-Depth | `'yolo'` | `yolo_size='n'`，`yolo_n_weights='weights/yolo26n-depth.pt'` |
+| YOLO26s-Depth | `'yolo'` | `yolo_size='s'`，`yolo_s_weights='weights/yolo26s-depth.pt'` |
+
+首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。两者在 `inference_checkpoint=None` 时直接使用所选预训练模型；将其设为训练生成的 `epoch_XXX.pt` 路径时，自动恢复该次训练的模型、采样和裁剪配置。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
 
 ## 选择 metric 或 relative 预训练权重
 
@@ -89,7 +99,7 @@ CPU 验证使用随机初始化的 metric ViT-S，将权重文件中输出卷积
 
 针对 3672×5496 输入，另有 DA 和两种 Restormer 配置的同尺寸训练步实测、整帧显存估算，以及用米制深度准确率判断是否值得换模型的方法。[DA 与 Restormer 的训练对照](RESTORMER_TRAINING_COMPARISON.md)
 
-同尺寸的 YOLO26n-Depth 原型已用官方权重验证 70 张相位子图回填。接入说明列出了与 DA 的耗时对照、米制标定和训练入口需要适配的位置。[YOLO26-Depth 大图接入验证](YOLO26_DEPTH.md)
+同尺寸的 YOLO26-Depth 使用官方权重逐子图预测，按坐标回填 70 张相位子图。说明包含 nano 与 DA 的原型耗时对照及米制标定方式。[YOLO26-Depth 大图接入验证](YOLO26_DEPTH.md)
 
 如果这 16 分钟只包含 50 次训练更新，平均就是 **19.2 秒/大图**。一次更新会处理一幅大图的全部子图、回填、计算整帧 loss，再反向传播一次。`batch_size=6` 是每次 DA 前向的子图数。例如 `phase_grid_xy=[10,7]` 的一幅图有 70 张子图，需要 **12 组前向**；默认 `[4,2]` 只有 8 张，则需要 2 组。先核实实际训练裁剪尺寸和网格，单凭原始文件尺寸与 batch 值无法判断哪一段占主要时间。
 
@@ -191,7 +201,7 @@ lr_mask=1e-3,
 
 **梯度与验证。** 训练使用直通估计器，用 sigmoid 的导数近似二元选择的梯度；测量分组和深度逆回填两处都参与反传。GT 和有效性掩码留在中心裁剪的原坐标系，位置先验使用本次实际选中的整数坐标。可设置 `freeze_da=True` 并关闭坐标先验、整合器，单独检验学习采样的贡献（N>1）。这仍是对已完整读入的测量做软件分组。要判断收益，用相同数据、DA 初始化及更新预算比较 `fixed` 与 `learned` 的测试 MAE 和 3% 命中率。
 
-**测试和实拍。** 将 `reconstruct_real.py` 中的 `CHECKPOINT` 指向本轮保存的权重，带真值测试运行 `python evaluate.py`，实拍运行 `python reconstruct_real.py`。checkpoint 包含掩码参数、网格、种子、规则版本和 DA 权重。推理从中恢复确定的整数坐标，对裁剪大图采样，逐子图预测米制深度，再按相同坐标回填。`save_sampling_preview=True` 会在导出整图的轮次中首幅测试图的 `sampling_N_parts/` 下保存编号子图、整组预览和实际使用的 `coords_yx.npy`，可与重载 checkpoint 后生成的坐标逐点核对。[采样实现](sampling.py) · [训练入口](train.py) · [权重回放测试](test_learned_mask.py)
+**测试和实拍。** 将 `settings.py` 中的 `inference_checkpoint` 指向本轮保存的权重，带真值测试运行 `python evaluate.py`，实拍运行 `python reconstruct_real.py`。checkpoint 包含掩码参数、网格、种子、规则版本和当前深度模型权重。推理从中恢复确定的整数坐标，对裁剪大图采样，逐子图预测米制深度，再按相同坐标回填。`save_sampling_preview=True` 会在导出整图的轮次中首幅测试图的 `sampling_N_parts/` 下保存编号子图、整组预览和实际使用的 `coords_yx.npy`，可与重载 checkpoint 后生成的坐标逐点核对。[采样实现](sampling.py) · [训练入口](train.py) · [权重回放测试](test_learned_mask.py)
 
 ## 准备训练数据并运行
 
@@ -209,7 +219,7 @@ lr_mask=1e-3,
 1. 安装适配设备的 PyTorch 和仓库依赖。在 `settings.py` 填写 `train_y`、`train_depth`、`val_y`、`val_depth`。同一场景的测量图与单通道深度 TIFF 使用同一文件名主干，二者须已配准。深度单位是米时用 `depth_scale=1`，毫米时用 `0.001`。
 2. 默认直接读原图。若希望复用磁盘缓存，可先运行 `python prepare_dataset.py`，再设 `training_input='prepared'`。缓存保存固定基础分组及坐标。使用可学习掩码时，训练从缓存还原裁剪测量，再应用当前掩码。两条入口沿用相同的灰度转换、米制单位和有效像素规则。
 3. 按所选 DA 类型填写对应的预训练权重路径，从仓库根目录运行 `python train.py`。训练入口默认逐项载入名称及形状均匹配的权重。每步使用同一幅图的全部子图；`batch_size` 控制单次 DA 前向的子图数，整帧回填后计算米制 L1 和可选的邻接梯度损失。显存紧张时可设 `batch_size=1`、`checkpoint_da_activations=True`，后者在反传时重算前向。模型选择及权重哈希见[官方权重来源](da_vendor/PROVENANCE.md)。
-4. 每轮直接从 `val_y`、`val_depth` 读取测试大图，对测量与配准深度作相同中心裁剪，在裁剪网格采样、重建和回填。实拍时在 `reconstruct_real.py` 填训练产生的 `CHECKPOINT`，在 `settings.py` 填 `real_dir`，运行 `python reconstruct_real.py` 即可。独立测试入口是 `python evaluate.py`，共用同一 `CHECKPOINT`。实拍和测试从权重恢复模型开关、掩码版本和种子，默认逐张子图前向。每轮实拍可设 `real_each_epoch=True`。
+4. 每轮直接从 `val_y`、`val_depth` 读取测试大图，对测量与配准深度作相同中心裁剪，在裁剪网格采样、重建和回填。实拍时在 `settings.py` 填训练产生的 `inference_checkpoint` 和 `real_dir`，运行 `python reconstruct_real.py` 即可。独立测试入口是 `python evaluate.py`，共用同一 `inference_checkpoint`。实拍和测试从权重恢复模型开关、掩码版本和种子，默认逐张子图前向。每轮实拍可设 `real_each_epoch=True`。
 
 ### 8 位或 32 位输入配 16 位深度真值
 
@@ -240,7 +250,7 @@ phase_grid_xy = [4, 2]
 
 ### 实拍重建的中心裁剪
 
-**实拍输入先按 `center_crop_hw=[高,宽]` 中心裁剪，再分解为子图、预测和回填。** 训练期间开启 `real_each_epoch=True` 时，每轮实拍使用该次训练配置。单独运行 `reconstruct_real.py` 时，裁剪尺寸、`expected_hw` 和 `resize_before_inference_crop` 均来自所选 checkpoint 保存的配置。因此，用旧权重重建时，只修改当前 `settings.py` 的裁剪尺寸，实际仍会沿用旧值。[实拍入口](reconstruct_real.py) · [训练入口](train.py)
+**实拍输入先按 `center_crop_hw=[高,宽]` 中心裁剪，再分解为子图、预测和回填。** 训练期间开启 `real_each_epoch=True` 时，每轮实拍使用该次训练配置。使用训练 checkpoint 单独运行 `reconstruct_real.py` 时，裁剪尺寸、`expected_hw` 和 `resize_before_inference_crop` 均来自所选 checkpoint 保存的配置。因此，用旧权重重建时，只修改当前 `settings.py` 的裁剪尺寸，实际仍会沿用旧值。[实拍入口](reconstruct_real.py) · [训练入口](train.py)
 
 默认 `resize_before_inference_crop=False`，直接从原图中心裁剪。例如 3000×5000 的原始测量图使用默认裁剪 1036×2072 时，左上角为零基坐标 `[982,1464]`。若 checkpoint 设置了 `resize_before_inference_crop=True` 且 `expected_hw=[1536,2500]`，则会先缩放到该尺寸，再从 `[250,214]` 裁剪。裁剪尺寸为 `None` 或旧配置缺少该字段时使用当前网格全幅；裁剪大于该网格时会报错。[裁剪实现](data.py)
 

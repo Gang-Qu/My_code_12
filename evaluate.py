@@ -8,7 +8,7 @@ from pathlib import Path
 from data import keep_training_frame, paired_files, read_pair, train_depth_threshold
 from metrics import EpochStats
 from outputs import plot_test_bins, save_result
-from reconstruct_real import inference_options, geometry, load_checkpoint, reconstruct
+from reconstruct_real import inference_model, inference_options, geometry, reconstruct
 from settings import SETTINGS
 from prep_preview import previews
 from sampling import gather
@@ -64,14 +64,11 @@ def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_ima
 
 
 if __name__ == '__main__':
-    from reconstruct_real import CHECKPOINT
     folder = Path(SETTINGS['output']) / 'evaluation'
-    net, config = load_checkpoint(CHECKPOINT, SETTINGS['device'], strict=SETTINGS['strict_inference_weights'],
-                                  report_path=folder / 'weight_load.json')
+    net, config, label = inference_model(SETTINGS, folder / 'weight_load.json')
     config['strict_inference_weights'] = SETTINGS['strict_inference_weights']
     config['min_train_depth_percent'] = train_depth_threshold(SETTINGS)
     config.update(val_image_extensions=SETTINGS['val_image_extensions'], depth_extensions=SETTINGS['depth_extensions'],
                   **inference_options(SETTINGS))
     pairs = paired_files(SETTINGS['val_y'], SETTINGS['val_depth'], config=config)
-    evaluate(net, config, pairs, folder, SETTINGS['device'],
-             Path(CHECKPOINT).stem)
+    evaluate(net, config, pairs, folder, SETTINGS['device'], label)

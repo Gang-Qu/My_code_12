@@ -12,7 +12,7 @@ from outputs import save_result
 from sampling import RULE, LEGACY_RULE, LEARNED_RULE
 from settings import SETTINGS
 
-CHECKPOINT = 'output/run/checkpoints/epoch_001.pt'
+CHECKPOINT = None  # legacy script override; prefer settings.py inference_checkpoint
 
 
 def inference_options(settings):
@@ -101,9 +101,21 @@ def load_checkpoint(path, device, *, strict=True, report_path=None):
     return net.to(device).eval(), dict(ck['config'])
 
 
+def inference_model(settings, report_path):
+    path = settings.get('inference_checkpoint') or CHECKPOINT
+    strict = settings['strict_inference_weights']
+    if path:
+        net, config = load_checkpoint(path, settings['device'], strict=strict, report_path=report_path)
+        return net, config, Path(path).stem
+    config = dict(settings, checkpoint=None, strict_weight_load=strict)
+    net = DepthModel(config).to(config['device']).eval()
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(net.weight_load, indent=2, ensure_ascii=False), encoding='utf8')
+    return net, config, 'pretrained'
+
+
 if __name__ == '__main__':
     folder = Path(SETTINGS['output']) / 'real' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    net, config = load_checkpoint(CHECKPOINT, SETTINGS['device'], strict=SETTINGS['strict_inference_weights'],
-                                  report_path=folder / 'weight_load.json')
+    net, config, _ = inference_model(SETTINGS, folder / 'weight_load.json')
     config.update(real_image_extensions=SETTINGS['real_image_extensions'], real_dir=SETTINGS['real_dir'], **inference_options(SETTINGS))
     run_real(net, config, folder, SETTINGS['device'])

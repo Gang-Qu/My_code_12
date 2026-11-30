@@ -1,7 +1,6 @@
 from pathlib import Path
 import sys,torch
 sys.path.insert(0,str(Path(__file__).parent/'da_vendor'))
-from depth_anything_v2.dpt import DepthAnythingV2
 from refiner import FrameRefiner
 
 def configure_attention(net,backend):
@@ -21,6 +20,7 @@ from torch.nn import functional as F
 
 from data import model_input
 from sampling import LEARNED_RULE, LearnedMask, fixed_coords, restore
+from yolo_depth import build_yolo, official_state, predict_yolo
 
 SPECS = {'vits': (64, [48, 96, 192, 384]), 'vitb': (128, [96, 192, 384, 768]),
          'vitl': (256, [256, 512, 1024, 1024])}
@@ -49,25 +49,35 @@ def load_matching_tensors(module, state, strict, skip_prefixes=()):
 
 
 def load_training_weights(net, c):
-    """Initialize all model weights before optimizer creation and record DA precedence."""
-    priority = c.get('da_weight_priority', True)
+    """Load matching tensors in priority order and record the source for each depth weight."""
+    backend = c.get('depth_backend', 'da')
+    predictor = getattr(net, backend)
+    priority_key = f'{backend}_weight_priority'
+    priority = c.get(priority_key, True)
     if type(priority) is not bool:
-        raise ValueError('da_weight_priority must be True or False')
+        raise ValueError(f'{priority_key} must be True or False')
     strict = c.get('strict_weight_load', False)
     if type(strict) is not bool:
         raise ValueError('strict_weight_load must be True or False')
     mode = c.get('da_model_type', 'metric')
-    da_key = 'relative_da_weights' if mode == 'relative' else 'da_weights'
-    order = ('checkpoint', da_key) if priority else (da_key, 'checkpoint')
+    weights_key = 'relative_da_weights' if mode == 'relative' else 'da_weights'
+    if backend == 'yolo':
+        weights_key = f"yolo_{c['yolo_size']}_weights"
+    order = ('checkpoint', weights_key) if priority else (weights_key, 'checkpoint')
     sources = {key: str(Path(c[key]).expanduser().resolve()) for key in order if c.get(key)}
     if not sources:
-        raise ValueError(f'Set {da_key} or checkpoint in settings.py')
+        raise ValueError(f'Set {weights_key} or checkpoint in settings.py')
     details = {}
-    da_sources = dict.fromkeys(net.da.state_dict(), 'initialization')
+    owners = dict.fromkeys(predictor.state_dict(), 'initialization')
+    prefix = backend + '.'
     for key, path in sources.items():
         if not Path(path).is_file():
             raise FileNotFoundError(f'{key}: {path}')
-        state = torch.load(path, map_location='cpu', weights_only=True)
+        ignored = []
+        if key != 'checkpoint' and backend == 'yolo':
+            state, ignored = official_state(path, c['yolo_size'])
+        else:
+            state = torch.load(path, map_location='cpu', weights_only=True)
         if not isinstance(state, dict):
             raise ValueError(f'{key}: expected a weight or checkpoint dictionary in {path}')
         if key == 'checkpoint':
@@ -75,35 +85,43 @@ def load_training_weights(net, c):
                 raise ValueError('checkpoint must be a My_code_12 training file containing model and config')
             saved = state['config']
             differences = []
-            if saved.get('da_model_type', 'metric') != mode:
+            other_backend = saved.get('depth_backend', 'da') != backend
+            if other_backend:
+                differences.append('depth_backend')
+            elif backend == 'yolo' and saved.get('yolo_size') != c['yolo_size']:
+                differences.append('yolo_size')
+            if backend == 'da' and saved.get('da_model_type', 'metric') != mode:
                 differences.append('da_model_type')
-            if mode == 'metric' and saved.get('metric_max_depth') != c['metric_max_depth']:
+            if backend == 'da' and mode == 'metric' and saved.get('metric_max_depth') != c['metric_max_depth']:
                 differences.append('metric_max_depth')
-            skip_prefixes = ()
+            skip_prefixes = ('coord_embed.',) if other_backend else ()
             if c['phase_mask_mode'] == 'learned' and (
                 state.get('rule') != LEARNED_RULE or any(
                     saved.get(k) != c[k] for k in ('phase_mask_seed', 'phase_grid_xy', 'mask_tile_hw')
                 )
             ):
                 differences.append('learned sampling layout')
-                skip_prefixes = ('mask.',)
+                skip_prefixes += ('mask.',)
             if strict and differences:
                 raise ValueError(f"checkpoint differs from settings.py: {', '.join(differences)}")
             detail = load_matching_tensors(net, state['model'], strict, skip_prefixes)
             detail['config_differences'] = differences
-            da_names = (name[3:] for name in detail['loaded'] if name.startswith('da.'))
+            names = (name[len(prefix):] for name in detail['loaded'] if name.startswith(prefix))
         else:
-            detail = load_matching_tensors(net.da, state.get('state_dict', state), strict)
-            da_names = detail['loaded']
-        da_sources.update(dict.fromkeys(da_names, key))
+            detail = load_matching_tensors(predictor, state.get('state_dict', state), strict)
+            if ignored:
+                detail['unused_release_tensors'] = ignored
+            names = detail['loaded']
+        owners.update(dict.fromkeys(names, key))
         details[key] = detail
         del state
     if not any(detail['loaded'] for detail in details.values()):
         raise ValueError(f'没有匹配当前模型的权重张量，请核对参数名称、形状与权重路径：{sources}')
-    owners = set(da_sources.values())
-    return dict(da_weight_priority=priority, strict_weight_load=strict, sources=sources,
-                details=details, da_tensor_sources=da_sources,
-                final_da_source=next(iter(owners)) if len(owners) == 1 else 'mixed')
+    used = set(owners.values())
+    if used == {'initialization'} and 'depth_backend' in details.get('checkpoint', {}).get('config_differences', ()):
+        raise ValueError(f'checkpoint belongs to another depth_backend; set {weights_key} for {backend}')
+    return {priority_key: priority, 'strict_weight_load': strict, 'sources': sources, 'details': details,
+            f'{backend}_tensor_sources': owners, f'final_{backend}_source': next(iter(used)) if len(used) == 1 else 'mixed'}
 
 
 class InverseDepthCalibration(nn.Module):
@@ -121,18 +139,30 @@ class InverseDepthCalibration(nn.Module):
 class DepthModel(nn.Module):
     def __init__(self, c, load_pretrained=True):
         super().__init__()
-        features, channels = SPECS[c['encoder']]
-        model_type = c.get('da_model_type', 'metric')
-        if model_type not in ('metric', 'relative'):
-            raise ValueError("da_model_type must be 'metric' or 'relative'")
-        maximum = c['metric_max_depth'] if model_type == 'metric' else None
-        if not 0 < c['depth_min'] < c['depth_max'] or (maximum is not None and c['depth_max'] > maximum):
+        self.backend = c.get('depth_backend', 'da')
+        self.calibration = None
+        if not 0 < c['depth_min'] < c['depth_max']:
             raise ValueError('Check metric depth range and depth unit')
-        self.da = DepthAnythingV2(encoder=c['encoder'], features=features,
-                                  out_channels=channels, max_depth=maximum)
-        self.calibration = InverseDepthCalibration() if model_type == 'relative' else None
-        configure_attention(self.da, c['attention_backend'])
-        self.checkpoint_activations = c.get('checkpoint_da_activations', False)
+        if self.backend == 'da':
+            from depth_anything_v2.dpt import DepthAnythingV2
+
+            features, channels = SPECS[c['encoder']]
+            model_type = c.get('da_model_type', 'metric')
+            if model_type not in ('metric', 'relative'):
+                raise ValueError("da_model_type must be 'metric' or 'relative'")
+            maximum = c['metric_max_depth'] if model_type == 'metric' else None
+            if maximum is not None and c['depth_max'] > maximum:
+                raise ValueError('Check metric depth range and depth unit')
+            self.da = DepthAnythingV2(encoder=c['encoder'], features=features,
+                                      out_channels=channels, max_depth=maximum)
+            if model_type == 'relative':
+                self.calibration = InverseDepthCalibration()
+            configure_attention(self.da, c['attention_backend'])
+        elif self.backend == 'yolo':
+            self.yolo = build_yolo(c['yolo_size'])
+        else:
+            raise ValueError("depth_backend must be 'da' or 'yolo'")
+        self.checkpoint_activations = c.get(f'checkpoint_{self.backend}_activations', False)
         self.grid_xy = tuple(c.get('phase_grid_xy', (4, 2)))
         self.register_buffer('_base_grid', None, persistent=False)
         self.register_buffer('_base_linear', None, persistent=False)
@@ -147,25 +177,54 @@ class DepthModel(nn.Module):
                      if self.mask_mode == 'learned' else None)
         self.coord_embed = None
         if c['use_coordinate_prior']:
-            self.coord_embed = nn.Conv2d(2, self.da.pretrained.embed_dim, 14, stride=14, bias=False)
+            if self.backend == 'da':
+                self.coord_embed = nn.Conv2d(2, self.da.pretrained.embed_dim, 14, stride=14, bias=False)
+            else:
+                self.coord_embed = nn.Conv2d(2, 3, 1, bias=False)
             nn.init.zeros_(self.coord_embed.weight)
         self.refiner = FrameRefiner('measurement') if c['use_refiner'] else None
-        self.da.requires_grad_(not c['freeze_da'])
-        self.da.pretrained.requires_grad_(not (c['freeze_encoder'] or c['freeze_da']))
+        self.freeze_depth = c.get(f'freeze_{self.backend}', False)
+        self.freeze_encoder = c['freeze_encoder']
+        getattr(self, self.backend).requires_grad_(not self.freeze_depth)
+        encoder, _ = self.encoder_decoder()
+        encoder.requires_grad_(not (self.freeze_encoder or self.freeze_depth))
 
         self.weight_load = load_training_weights(self, c) if load_pretrained else None
+        self.train()
+
+    def encoder_decoder(self):
+        if self.backend == 'da':
+            return self.da.pretrained, self.da.depth_head
+        split = len(self.yolo.yaml['backbone'])
+        return self.yolo.model[:split], self.yolo.model[split:]
+
+    def train(self, mode=True):
+        super().train(mode)
+        if mode:
+            if self.freeze_depth:
+                getattr(self, self.backend).eval()
+            elif self.freeze_encoder:
+                self.encoder_decoder()[0].eval()
+            if self.backend == 'yolo':
+                # Small phase groups share a scene. Keep pretrained running
+                # statistics stable, including when backward recomputes a group.
+                for layer in self.yolo.modules():
+                    if isinstance(layer, nn.BatchNorm2d):
+                        layer.eval()
+        return self
 
     def predict_parts(self, parts, coords, hw):
         h, w = parts.shape[-2:]
-        pad = (0, -w % 14, 0, -h % 14)
-        x = model_input(F.pad(parts, pad))
-        tokens = None
+        xy = None
         if self.coord_embed is not None:
-            # Channels are normalized row, column in the whole measurement.
             scale = parts.new_tensor([max(hw[0]-1, 1), max(hw[1]-1, 1)])
             xy = (2 * coords.float() / scale - 1).masked_fill(coords < 0, 0)
-            xy = F.pad(xy.permute(0, 3, 1, 2), pad)
-            tokens = self.coord_embed(xy).flatten(2).transpose(1, 2)
+            xy = xy.permute(0, 3, 1, 2)
+        if self.backend == 'yolo':
+            return predict_yolo(self.yolo, parts, self.coord_embed(xy) if xy is not None else None)
+        pad = (0, -w % 14, 0, -h % 14)
+        x = model_input(F.pad(parts, pad))
+        tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)
         depth = self.da(x, coord_tokens=tokens)[:, :h, :w].float()
         return self.calibration(depth) if self.calibration is not None else depth
 
