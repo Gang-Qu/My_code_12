@@ -1,4 +1,4 @@
-"""Compare per-object depth medians on the training resize and center-crop grid."""
+"""Compare depth at mask centroids and mean region depths on the training resize and center-crop grid."""
 import colorsys
 import json
 import re
@@ -87,27 +87,30 @@ def axis_map(old_len, old_start, old_size, new_len, new_slice):
     return mapped.clip(0, old_size-1), (mapped >= 0) & (mapped < old_size)
 
 
-def median_point(values, selected):
-    flat = np.flatnonzero(selected)
-    if not flat.size:
-        return None
-    samples = values.ravel()[flat]
-    # Average the two central values in float64, even for float32 metric images.
-    mid = len(samples) // 2
-    order = [(len(samples)-1)//2, mid]
-    partitioned = np.partition(samples, order)
-    lo, hi = partitioned[order]
-    median = (float(lo) + float(hi)) / 2
-    # Points at either middle value are equally near the median. Choose the one
-    # nearest to the valid region's centroid, then the first in row-major order.
-    width = values.shape[1]
-    candidates = flat[(samples == lo) | (samples == hi)]
-    ys, xs = np.divmod(candidates, width)
-    cy = (flat // width).mean()
-    cx = (flat % width).mean()
-    idx = np.argmin((ys-cy)**2 + (xs-cx)**2)
-    point = [int(ys[idx]), int(xs[idx])]
-    return dict(median_m=median, point_yx=point, point_depth_m=float(values[tuple(point)]))
+def region_depths(mask, pred, gt, valid_pred, valid_gt, common):
+    moments = cv2.moments(mask.astype(np.uint8), binaryImage=True)
+    count = int(moments['m00'])
+    centroid = point = None
+    if count:
+        centroid = [moments[key] / count for key in ('m01', 'm10')]
+        point = [int(np.floor(v + 0.5)) for v in centroid]
+    selected = mask & common
+    compared = int(np.count_nonzero(selected))
+    result = dict(mask_pixels=count, centroid_yx=centroid, point_yx=point, compared_pixels=compared)
+    for name, values, valid in [('prediction', pred, valid_pred), ('gt', gt, valid_gt)]:
+        depth = None
+        if point is not None and mask[tuple(point)] and valid[tuple(point)]:
+            depth = float(values[tuple(point)])
+        mean = float(np.mean(values, where=selected, dtype=np.float64)) if compared else None
+        result[name] = dict(point_depth_m=depth, mean_m=mean)
+    delta = result['prediction']['mean_m'] - result['gt']['mean_m'] if compared else None
+    result.update(mean_delta_m=delta, abs_mean_delta_m=abs(delta) if compared else None,
+                  relative_mean_error_pct=100*abs(delta)/result['gt']['mean_m'] if compared else None)
+    return result
+
+
+def display_depth(value):
+    return 'N/A' if value is None else f'{value:.4f} m'
 
 
 def depth_panel(values, valid, low, high):
@@ -132,15 +135,12 @@ def font_for(size):
             return ImageFont.load_default()
 
 
-def draw_point(panel, item, text, color, radius, font, circle):
+def draw_point(panel, point, text, color, radius, font):
     draw = ImageDraw.Draw(panel)
-    y, x = item['point_yx']
+    y, x = point
     for ink, width in [('black', max(3, radius//2+2)), (color, max(1, radius//2))]:
-        if circle:
-            draw.ellipse((x-radius,y-radius,x+radius,y+radius), outline=ink, width=width)
-        else:
-            draw.line((x-radius,y,x+radius,y), fill=ink, width=width)
-            draw.line((x,y-radius,x,y+radius), fill=ink, width=width)
+        draw.line((x-radius,y,x+radius,y), fill=ink, width=width)
+        draw.line((x,y-radius,x,y+radius), fill=ink, width=width)
     box = draw.textbbox((0, 0), text, font=font, stroke_width=1)
     left = max(0, min(x+radius+2, panel.width-box[2]-1))
     top = max(0, min(y-radius, panel.height-box[3]-1))
@@ -149,10 +149,10 @@ def draw_point(panel, item, text, color, radius, font, circle):
 
 def save_strip(path, panels, titles, rows, font, line_height):
     w, h = panels[0].size
-    labels = [f"#{r['mask_id']}  pred {r['prediction']['median_m']:.4f} m   "
-              f"GT {r['gt']['median_m']:.4f} m   delta {r['median_delta_m']:+.4f} m   "
-              f"pixels {r['compared_pixels']}/{r['mask_pixels']}"
-              if r['compared_pixels'] else f"#{r['mask_id']}  no comparable pixels" for r in rows]
+    labels = [f"#{r['mask_id']}  Center (pred / GT): {display_depth(r['prediction']['point_depth_m'])}"
+              f" / {display_depth(r['gt']['point_depth_m'])}    Mean (pred / GT): "
+              f"{display_depth(r['prediction']['mean_m'])} / {display_depth(r['gt']['mean_m'])}"
+              f"    Pixels: {r['compared_pixels']}/{r['mask_pixels']}" for r in rows]
     width = max(w*len(panels), max((font.getbbox(s)[2] for s in labels), default=0)+12)
     canvas = Image.new('RGB', (width, h+line_height*(1+len(labels))), 'white')
     draw = ImageDraw.Draw(canvas)
@@ -217,7 +217,8 @@ def compare_frame(base, source_stem, masks, c, options, single):
     gt = resize_gt(depth_image(gt_path), grid)[region].astype(np.float64) * c['depth_scale']
     low, high = c['depth_min'], c['depth_max']
     valid_gt = np.isfinite(gt) & (gt > 0) & (gt >= low) & (gt <= high)
-    common = coverage & np.isfinite(pred) & valid_gt & gray_valid
+    valid_pred = coverage & np.isfinite(pred) & gray_valid
+    common = valid_pred & valid_gt
     if test_valid is not None:
         common &= test_valid[index]
     if estimated:
@@ -240,41 +241,35 @@ def compare_frame(base, source_stem, masks, c, options, single):
         color = tuple(round(255*v) for v in colorsys.hsv_to_rgb((0.13+i*0.618034)%1, .85, 1))
         for panel in panels:
             panel.paste(color, (0,0,panel.width,panel.height), edge)
-        selected = mask & common
-        p, g = median_point(pred, selected), median_point(gt, selected)
-        n = int(mask.sum())
+        row = region_depths(mask, pred, gt, valid_pred, valid_gt, common)
         covered = int(np.count_nonzero(mask & coverage))
+        n = row['mask_pixels']
         mask_id = mask_path.stem if distinct_stems else mask_path.name
-        row = dict(mask_id=mask_id, mask_file=str(mask_path), color_rgb=color, mask_pixels=n,
-                   covered_pixels=covered, coverage_fraction=covered/n if n else None,
-                   compared_pixels=int(selected.sum()), prediction=p, gt=g,
-                   median_delta_m=None, abs_median_delta_m=None, relative_median_error_pct=None)
-        if p:
-            delta = p['median_m'] - g['median_m']
-            row.update(median_delta_m=delta, abs_median_delta_m=abs(delta),
-                       relative_median_error_pct=100*abs(delta)/g['median_m'])
-            for point in (p, g):
-                y, x = point['point_yx']
-                point['point_resized_yx'] = [y + region[0].start, x + region[1].start]
-                if source_axes is not None:
-                    point['point_source_yx'] = [int(source_axes[0][y]), int(source_axes[1][x])]
-            y, x = p['point_yx']
-            p['point_test_yx'] = [int(maps[0][0][y]), int(maps[1][0][x])]
+        row.update(mask_id=mask_id, mask_file=str(mask_path), color_rgb=color,
+                   covered_pixels=covered, coverage_fraction=covered/n if n else None)
+        if row['point_yx'] is not None:
+            y, x = row['point_yx']
+            row['point_resized_yx'] = [y + region[0].start, x + region[1].start]
+            if source_axes is not None:
+                row['point_source_yx'] = [int(source_axes[0][y]), int(source_axes[1][x])]
+            if coverage[y, x]:
+                row['point_test_yx'] = [int(maps[0][0][y]), int(maps[1][0][x])]
         if estimated:
-            row['png_endpoint_pixels'] = int(np.count_nonzero(selected & endpoints))
+            row['png_endpoint_pixels'] = int(np.count_nonzero(mask & common & endpoints))
         rows.append(row)
     for row in rows:
-        if not row['compared_pixels']:
+        point = row['point_yx']
+        if point is None:
             continue
-        for field, panel, circle in [('prediction',pred_panel,False), ('gt',gt_panel,True)]:
-            item = row[field]
-            text = f"#{row['mask_id']} {item['median_m']:.3f}m"
-            draw_point(panel, item, text, row['color_rgb'], max(3,font_size//3), font, circle)
-            # The depth panels and footer carry the labels. Keep the gray overlay legible.
-            draw_point(gray_panel, item, '', row['color_rgb'], max(3,font_size//3), font, circle)
+        radius = max(3, font_size//3)
+        label = f"#{row['mask_id']}"
+        draw_point(gray_panel, point, label, row['color_rgb'], radius, font)
+        for field, panel in [('prediction', pred_panel), ('gt', gt_panel)]:
+            depth = display_depth(row[field]['point_depth_m'])
+            draw_point(panel, point, f"{label} {depth}", row['color_rgb'], radius, font)
     out = Path(options['output']) / base.name
     out.mkdir(parents=True, exist_ok=True)
-    titles = ['Gray (+ pred, o GT)', 'Prediction (+)' + ('  PNG estimate' if estimated else ''), 'Ground truth (o)']
+    titles = ['Gray (+ centroid)', 'Prediction (m)' + ('  PNG estimate' if estimated else ''), 'Ground truth (m)']
     for name, start in [('prediction_gt.png',1), ('gray_prediction_gt.png',0)]:
         save_strip(out/name, panels[start:], titles[start:], rows, font, font_size+10)
     result = dict(frame=source_stem, prediction_source=metric_file, prediction_is_png_estimate=estimated,
@@ -283,7 +278,7 @@ def compare_frame(base, source_stem, masks, c, options, single):
                   geometry=target, test_resized_hw=list(test_grid), test_crop_origin_yx=list(old_origin),
                   test_hw=list(old_hw), coordinate_system='zero-based [row, column] within analysis crop',
                   masks=rows)
-    (out/'medians.json').write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf8')
+    (out/'centers.json').write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf8')
     return out
 
 
