@@ -49,7 +49,7 @@ class ReconstructionSpeedTests(unittest.TestCase):
             def forward_frame(self, image, chunk, return_coords):
                 return image
         y = np.array([[1.5]], dtype=np.float32)
-        np.testing.assert_equal(reconstruct(Echo(), y, SETTINGS, 'cpu'), y)
+        np.testing.assert_equal(reconstruct(Echo(), y, dict(SETTINGS, spatial_mode='phase'), 'cpu'), y)
         with self.assertRaisesRegex(ValueError, 'CUDA'):
             reconstruct(Echo(), y, dict(SETTINGS, inference_precision='float16'), 'cpu')
 
@@ -66,8 +66,9 @@ class ReconstructionSpeedTests(unittest.TestCase):
                 return depth
         net = Projection().cuda().eval()
         y = np.ones((16, 16), dtype=np.float32)
-        fp32 = reconstruct(net, y, SETTINGS, 'cuda')
-        fp16 = reconstruct(net, y, dict(SETTINGS, inference_precision='float16'), 'cuda')
+        c = dict(SETTINGS, spatial_mode='phase')
+        fp32 = reconstruct(net, y, c, 'cuda')
+        fp16 = reconstruct(net, y, dict(c, inference_precision='float16'), 'cuda')
         self.assertEqual(net.compute_dtype, torch.float16)
         self.assertEqual(fp16.dtype, np.float32)
         np.testing.assert_allclose(fp16, fp32, atol=.002)

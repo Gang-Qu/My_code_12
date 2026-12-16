@@ -6,11 +6,19 @@ SETTINGS = dict(
     val_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     real_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     depth_extensions=['.tif', '.tiff'],  # paired train/validation depth labels
-    expected_hw=None,  # Native registered pairs preserve PSF scale. Set [H, W] to resize.
-    center_crop_hw=[1036, 2072],  # H,W after resize; None keeps the full grid
+    spatial_mode='tiles',  # tiles 连续原生窗口，phase 复现旧交错采样
+    tile_hw=[588, 812],  # 高、宽。DA 推荐 14 的倍数
+    overlap_hw=[140, 140],  # 窗口最小重叠，推理尾窗贴边
+    train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
+    tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
+    overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
+    sensor_hw=None, sim_origin_xy=None,  # 默认读 TIFF 元数据，手填原点按一基 x,y
+    inference_geometry='auto',  # auto 新模型使用当前窗口，旧模型按存档。另可选 settings / checkpoint
+    expected_hw=None,  # tiles 保留像素间距，phase 可设 [H,W] 缩放
+    center_crop_hw=None,  # None 全视场，指定 [H,W] 则只处理中心区域
     resize_before_inference_crop=False,  # test/real: center crop native input by default
-    phase_grid_xy=[4, 2],  # horizontal, vertical; produces 4*2 subimages
-    training_input='raw',  # 'raw' or existing 'prepared' fixed-mask NPZ
+    phase_grid_xy=[4, 2],  # 仅 phase 使用，横向、纵向
+    training_input='raw',  # tiles 使用 raw。phase 也可选 prepared
     phase_mask_mode='fixed', phase_mask_seed=41,  # 'fixed' or 'learned'
     mask_tile_hw=[16, 16],  # in grid cells; learned switches shared across frames
     lr_mask=1e-3,
@@ -38,9 +46,9 @@ SETTINGS = dict(
     da_weight_priority=True,  # with both files, official DA overrides checkpoint DA
     strict_weight_load=False,  # training: copy tensors with matching names and shapes
     strict_inference_weights=True,  # standalone evaluation/real: set False to allow partial replay
-    use_coordinate_prior=False, use_refiner=False,
+    use_coordinate_prior=True, use_refiner=False,  # tiles 注入全传感器绝对坐标，初始权重为零
     freeze_encoder=False, freeze_da=False, attention_backend='sdpa',
-    device='cuda', batch_size=2, inference_batch_size=1, epochs=20,
+    device='cuda', batch_size=2, inference_batch_size=1, epochs=20,  # tiles 每批连续窗口数
     inference_precision='float32',  # 'float16' / 'bfloat16' enable CUDA autocast for reconstruction
     fast_reconstruction_export=False,  # uncompressed NPZ and low-compression full-resolution PNG
     profile_train_steps=0,  # e.g. 10: synchronized per-stage times for first N training updates
@@ -53,3 +61,28 @@ SETTINGS = dict(
     test_export_every=1,  # full-resolution test files every N epochs and the final epoch
     real_each_epoch=False, train_save_every=200,
 )
+
+
+def tiled(c):
+    mode = c.get('spatial_mode', 'phase')  # Old checkpoints predate spatial_mode.
+    if mode not in ('tiles', 'phase'):
+        raise ValueError(f"spatial_mode={mode!r} must be 'tiles' or 'phase'")
+    return mode == 'tiles'
+
+
+def validate_spatial(c, *, training=False):
+    if not tiled(c):
+        return
+    from tile_inference import tile_plan
+    tile_plan((1, 1), c)
+    if c.get('expected_hw') is not None or c.get('resize_before_inference_crop', False):
+        raise ValueError("spatial_mode='tiles' requires expected_hw=None and "
+                         "resize_before_inference_crop=False to preserve PSF scale")
+    if c.get('phase_mask_mode', 'fixed') != 'fixed':
+        raise ValueError("phase_mask_mode='learned' only applies to spatial_mode='phase'")
+    if training:
+        if c.get('training_input') != 'raw':
+            raise ValueError("spatial_mode='tiles' requires training_input='raw'. "
+                             "Use spatial_mode='phase' for prepared mask caches.")
+        from tile_training import validate_training_windows
+        validate_training_windows(c)

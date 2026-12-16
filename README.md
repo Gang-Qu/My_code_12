@@ -1,6 +1,44 @@
 # My_code_12 · DA 与 YOLO26-Depth 大图米制深度重建
 
-输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。坐标先验和整图整合默认均关闭，可以独立开启。
+输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。新训练默认使用全视场连续裁块、传感器绝对坐标和重叠窗口一致性监督。
+
+## 全视场连续裁块（默认）
+
+在 [settings.py](settings.py) 中填写数据、相机标定与权重路径后直接运行 [train.py](train.py)。无需生成掩码缓存。默认保留成像时的像素间距，不缩小整图。训练抽取连续局部，测试和实拍遍历整个视场。
+
+```python
+spatial_mode='tiles',
+training_input='raw',
+expected_hw=None, center_crop_hw=None,
+tile_hw=[588, 812], overlap_hw=[140, 140],
+use_coordinate_prior=True, use_refiner=False,
+batch_size=2, train_batches_per_frame=1,
+tile_boundary_probability=0.25,
+depth_l1_weight=1., depth_edge_weight=0.1, overlap_loss_weight=0.05,
+inference_batch_size=1, inference_geometry='auto',
+```
+
+**每轮训练覆盖多少位置？** [采样器](tile_training.py) 在可选左上角范围内沿行、列各分三段，按帧、轮和批次轮换九个分区。外侧分区每个轴以 25% 的概率直接贴边。整帧读入一次，每轮每帧默认抽一对相邻窗口，共同前向、反传并更新一次。不同批次的计算图互相独立。增加 `train_batches_per_frame` 可以用同一次读图训练多批。例如设为 4、`batch_size=2` 时，通常每帧抽 8 块、更新 4 次。训练采用随机抽样，单轮不保证遍历每帧全部位置。
+
+**监督范围。** `min_train_depth_percent` 在抽块前按整幅输入或指定的中心区域筛帧。空窗会重采样。有效点稀疏或图像小于窗口而找不到有效邻窗时，保留单块深度监督。若整个数据集都没有可用配对，请检查 `tile_training.jsonl` 的 `overlapping_pairs`、图像尺寸及有效深度掩码。
+
+**训练损失。** 每批按有效像素计算米制深度 L1，按块内有效水平和垂直相邻点计算预测与真值的深度梯度差。配对损失在两块共有且都有效的传感器坐标上，对两次预测的米制深度绝对差求均值。两边均接收梯度，缺少交集时该项为零。默认总损失为 `depth_l1 + 0.1 × depth_edge + 0.05 × overlap_l1`。验证指标只在融合后的图像上计算一次，避免重复统计重叠像素。每轮的 `tile_training.jsonl` 记录各项按更新次数平均的训练损失、窗口数与配对数。
+
+**坐标。** 位置投影从零初始化，首次加载官方 DA 时不改变图像特征。坐标依次加上文件在传感器上的原点、中心裁剪和滑窗位移，按全传感器高宽归一化到 [−1,1]。重叠处同一物理像素具有相同输入坐标。My_code_11 写出的 TIFF 可自动读取 `sensor_hw` 和 `origin_xy`。无记录时按整幅传感器处理。若文件已经是无元数据的原生裁剪，填 `sensor_hw=[3672,5496]`，再填 `sim_origin_xy` 或 `real_origin_xy`，采用从 1 开始的 [横坐标,纵坐标]。相互冲突或越界会指出出错文件和设置。NPZ 的 `sensor_origin_yx` 采用从 0 开始的 [行,列]。
+
+**推理。** [滑窗融合](tile_inference.py) 对 3672×5496 默认生成 8 行 × 8 列的 64 个矩形，常规步长为 448×672。末窗贴住真实边界，最后行、列的重叠分别为 192、160 像素。按实际重叠做余弦渐变，逐轴归一化后用 float32 累加。外边界不衰减。NPZ 的 `geometry_json.tile_plan` 保存窗口起点和尺寸。小图按实际尺寸运行，DA 在窗口内部自动补齐至 14 的倍数，输出再裁回。140 像素是参考近距散斑尺寸的起点，建议与较小重叠量在相同留出场景上比较。
+
+**显存与速度。** 若显存不足先试 `tile_hw=[448,672]`、`checkpoint_da_activations=True`。正的配对权重要求训练批量为偶数且至少 2。设 `overlap_loss_weight=0` 可独立抽块并使用 `batch_size=1`，推理仍可重叠。推理吞吐由 `inference_batch_size` 独立控制。使用 `profile_train_steps` 测量训练分段耗时和峰值显存。原图查重先比较文件长度和三个小片段，再用完整 SHA256 确认候选。
+
+**旧权重和对照。** 继续微调旧权重时填 `checkpoint`，只使用整模型权重可将 `da_weights=None`。同时填两种权重时，若希望整模型优先，请设 `da_weight_priority=False`。从旧版 phase 迁移时保留匹配的 DA 参数，坐标系不同的坐标投影会跳过并重新学习。建议使用默认 `strict_weight_load=False` 并检查 `weight_load.json`。要恢复旧基线，设置 `spatial_mode='phase'`、`phase_grid_xy=[4,2]`、`center_crop_hw=[1036,2072]`、`use_coordinate_prior=False`。掩码、`prepare_dataset.py` 缓存与分组预览只用于 phase。
+
+| 独立测试和实拍的 inference_geometry | 几何配置来源 |
+|---|---|
+| `auto` | 新连续窗口模型使用当前窗口及裁剪设置，旧 phase 模型恢复原配置。当前未手填传感器尺寸时保留已存尺寸 |
+| `checkpoint` | 使用存档的窗口、裁剪及采样配置 |
+| `settings` | 显式使用当前几何配置。学习掩码不可更改布局。相对坐标投影与绝对坐标投影不可直接跨模式回放 |
+
+相机校正和实拍原点使用当前采集设置。训练中每轮评估使用本次训练几何。独立推理日志中的 `[geometry]` 可核对实际生效的设置。直接调用 Python 时，原生窗口训练用 `net.forward_tiles`，整图推理用 `reconstruct(net, y, c, device, meta=meta)`，其中 `meta` 来自 `read_pair` 或 [实拍入口](reconstruct_real.py)。原先的 `net.forward_frame` 是 phase 分组接口。
 
 ## 连接 My_code_11 的仿真与实拍
 
@@ -17,7 +55,7 @@ sim_camera_profile="",
 real_origin_xy=None,
 repair_hot_pixels=True,
 expected_hw=None,
-center_crop_hw=[1036, 2072],
+center_crop_hw=None,
 depth_scale=1., depth_min=.6, depth_max=9.,
 real_each_epoch=True,
 ```
@@ -37,9 +75,9 @@ real_each_epoch=True,
 
 ### 设计审查与适用范围
 
-当前 DA 或 YOLO 后端从编码测量学习米制深度。PSF 参与生成训练数据，重建本身没有测量残差反投影。网络按选定网格分解测量，再将各子图的预测回填，利用原图邻接关系计算米制深度和边缘损失。相机标定解决灰度与像素位置的对应问题，真实深度精度仍取决于标定、训练场景和真实光学响应的差异。
+当前 DA 或 YOLO 后端从编码测量学习米制深度。PSF 参与生成训练数据，重建本身没有测量残差反投影。连续窗口保留真实相邻像素，旧版 phase 将各子图的预测回填后计算监督损失。相机标定解决灰度与像素位置的对应问题，真实深度精度仍取决于标定、训练场景和真实光学响应的差异。
 
-新训练默认保持传感器像素间距并做相同的中心裁剪。此前将整幅 3672×5496 仅在训练时缩放为 1536×2500，会改变散斑形态和视场。原生模式要求测量与真值尺寸一致。已保存为米的深度 TIFF 保留 0.6–9 m 范围内的像素，模型的 Hypersim 输出头仍保持 20 m 标度。默认每幅图需要至少 80% 的裁剪区落入监督范围。场景深度跨度较大时可降低 `min_train_depth_percent`，始终跳过无有效监督的图像。
+新训练默认保留整个视场和原始像素间距。此前将整幅 3672×5496 仅在训练时缩放为 1536×2500，会改变散斑形态和视场。原生模式要求测量与真值尺寸一致。已保存为米的深度 TIFF 保留 0.6–9 m 范围内的像素，模型的 Hypersim 输出头仍保持 20 m 标度。默认每幅图需要至少 80% 的裁剪区落入监督范围。场景深度跨度较大时可降低 `min_train_depth_percent`，始终跳过无有效监督的图像。
 
 对于小散斑，4×2 子图的分解会拆开邻近测量像素。建议比较 `use_refiner=False/True` 两组训练，后者在全分辨率用原始测量和回填深度预测局部修正。也可在同一小块上测试 `phase_grid_xy=[1,1]` 作为保留邻接的对照。比较同一批独立场景的米制 MAE、3% 准确率及分距离误差。若要评价四角，请单独验证覆盖四角的区域，不能从中心裁剪成绩推断全场精度。
 
@@ -51,7 +89,7 @@ real_each_epoch=True,
 | YOLO26n-Depth | `'yolo'` | `yolo_size='n'`，`yolo_n_weights='weights/yolo26n-depth.pt'` |
 | YOLO26s-Depth | `'yolo'` | `yolo_size='s'`，`yolo_s_weights='weights/yolo26s-depth.pt'` |
 
-首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。两者在 `inference_checkpoint=None` 时直接使用所选预训练模型；将其设为训练生成的 `epoch_XXX.pt` 路径时，自动恢复该次训练的模型、采样和裁剪配置。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
+首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。两者在 `inference_checkpoint=None` 时直接使用所选预训练模型；将其设为训练生成的 `epoch_XXX.pt` 路径时，自动恢复该次训练的模型，采样和裁剪配置由 `inference_geometry` 决定。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
 
 ## 选择 metric 或 relative 预训练权重
 
@@ -111,7 +149,7 @@ CPU 验证使用随机初始化的 metric ViT-S，将权重文件中输出卷积
 
 原图模式可直接改设置后运行 `python train.py`。预处理也按当前阈值筛选；使用已有 NPZ 时可以提高阈值。若调低后有原来未缓存的图重新达标，重新运行 `python prepare_dataset.py` 或切换到原图模式。开启审查时，`depth_range_audit.json` 的 `splits.train.skipped_frames` 记录全部被排除的帧；关闭时在有排除项的运行目录查看 `skipped_train.json`。
 
-每轮测试和独立运行 `python evaluate.py` 都在实际测试裁剪区域上判定覆盖率。只有保留帧的有效像素参与 MAE、RMSE、测试损失、0.1 m 分箱像素比例和相对误差 3% 以内的准确率。独立测试从当前 `settings.py` 读取覆盖率阈值，深度上下限和裁剪配置沿用所选 checkpoint。
+每轮测试和独立运行 `python evaluate.py` 都在实际测试裁剪区域上判定覆盖率。只有保留帧的有效像素参与 MAE、RMSE、测试损失、0.1 m 分箱像素比例和相对误差 3% 以内的准确率。独立测试从当前 `settings.py` 读取覆盖率阈值，深度上下限由所选 checkpoint 决定，裁剪配置按 inference_geometry 选择。
 
 每轮的 `metrics.json` 在 `evaluation` 中记录实际阈值（`min_depth_in_range_percent`）、候选帧数（`total_frames`）和保留帧数（`retained_frames`），在 `skipped_frames` 中列出被排除的标签路径。若测试集全部被筛除，有效像素数为 0，MAE 和准确率均为 `null`。实拍重建无需真值。
 
@@ -123,7 +161,11 @@ CPU 验证使用随机初始化的 metric ViT-S，将权重文件中输出卷积
 - 终端的 `Depth audit train` 是训练集统计。`below`、`above` 分别是裁剪区域内低于下限、高于上限的正有限深度像素数；零、负数和非有限值在 JSON 中单列。`supervised` 是实际参与损失的像素数，要求米制深度在闭区间内且对应测量有效。`kept_frames=3/4` 表示 4 帧中保留了 3 帧。
 - 直接运行 `python train.py` 即会筛选。默认范围 0.6–9 m 时，一张图里的 0.6、2、9 m 可以参加损失，0.1、10 m 和 NaN 被屏蔽。整帧监督点为零就跳过，下一张有效图继续训练。如果整个训练集都未达到保留条件，训练会提示检查覆盖率阈值、深度单位及裁剪；此时根据报告核对 `depth_scale`、范围和裁剪区域。筛选只决定训练和评价用哪些数据，原始图像文件保持原样。
 - `retained_frames` 和 `zero_supervision_frames` 分别记录保留帧数和无监督帧清单。预生成缓存时只为保留帧写 NPZ；从已有缓存训练也会筛选。旧缓存仅能核实有效点数，过滤前的深度范围可在原始 TIFF 上单独审查。测试审查的 `splits.val.skipped_frames` 同时包括覆盖率低于阈值的帧和无监督点的帧。
-- 交互终端在同一行刷新，左侧显示当前帧的 `loss`，右侧显示 epoch、帧计数和本轮百分比，轮末补充测试 MAE 和 3% 命中率。输出重定向到日志时每轮保留一条汇总。
+- 交互终端在同一行刷新，左侧显示当前批的 `loss`，右侧显示 epoch、更新计数和本轮百分比，轮末补充测试 MAE 和 3% 命中率。输出重定向到日志时每轮保留一条汇总。
+
+## 旧版 phase 模式的速度与采样对照
+
+本节到“准备训练数据并运行”之前的分组示例均需 `spatial_mode='phase'`。tiles 的每批含义和设置见文首。
 
 ### 如何缩短训练时间
 
@@ -134,7 +176,7 @@ CPU 验证使用随机初始化的 metric ViT-S，将权重文件中输出卷积
 | GPU 有显存余量，DA 前向占主要时间 | 同一裁剪、权重和种子下，把训练 `batch_size` 从 2 试到 4，或将 `inference_batch_size` 从 1 试到 2。以 8 张子图为例，训练 DA 调用从 4 次变成 2 次，仍是每幅图更新一次参数。对比每帧耗时和峰值显存；显存紧张时保留原设置。CUDA 默认启用 AMP 和 SDPA。 |
 | 每轮重复解码原图、resize 很慢 | 固定数据与裁剪时，可运行一次 `prepare_dataset.py` 并试 `training_input='prepared'`。固定模式可直接读取已分组数据；可学习模式仍会还原整图并在线采样。NPZ 还存坐标，网络盘读取较慢时应实测 raw 和 prepared 的用时。 |
 
-针对默认 1036×2072、横 4 纵 2 的在线固定采样，模型现在复用同尺寸的线性像素索引进行取点、回填。可学习掩码训练在关闭坐标先验且无需导出坐标时，省去一次整数坐标交换。用本机 CPU 双线程对固定采样的取点和回填做交替计时，预热后 10 次中位数由 30.18 ms 降至 2.55 ms，输出逐像素一致。该测量只含索引操作；尚无目标 GPU、真实训练数据的整轮耗时。比较整轮速度时，请同时记录训练迭代耗时和轮末评估/写盘耗时。
+针对旧版 1036×2072、横 4 纵 2 的在线固定采样，模型现在复用同尺寸的线性像素索引进行取点、回填。可学习掩码训练在关闭坐标先验且无需导出坐标时，省去一次整数坐标交换。用本机 CPU 双线程对固定采样的取点和回填做交替计时，预热后 10 次中位数由 30.18 ms 降至 2.55 ms，输出逐像素一致。该测量只含索引操作；尚无目标 GPU、真实训练数据的整轮耗时。比较整轮速度时，请同时记录训练迭代耗时和轮末评估/写盘耗时。
 
 ### batch_size=6 时，50 次训练更新用 16 分钟
 
@@ -175,7 +217,7 @@ inference_precision='float32',
 | 首帧明显更慢 | 首帧可能包含固定掩码生成、索引建立和后端预热。比较同尺寸后续多帧的中位数。学习掩码推理现在先在周期 tile 上组合交换顺序，再对全尺寸数据做一次重排，直接使用已有掩码权重。 |
 | `read_crop` 或 `metrics` 占比高 | 先对照本地盘与当前数据路径。测试的 `metrics` 包含有效像素、误差与分箱统计，实拍无需真值统计。测试的逐帧时间也保存在 `metrics.json → per_image → timing_s`，实拍逐帧打印。汇总画图、加载权重等一次性开销独立于这些时间。 |
 
-**确认实际重建尺寸。** 看计时行中的 `(H,W)` 或同帧 NPZ 的 `depth_m.shape`。3000×5000 原图若使用默认中心裁剪，实际 DA 输入来自 1036×2072 的区域。若 checkpoint 确实重建整幅 3000×5000，横纵网格 `[4,2]` 将得到 8 张 1500×1250 子图，每张补齐后有 9720 个空间 token；`[10,6]` 则得到 60 张 500×500 子图，每张有 1296 个。较小子图能降低全局注意力的开销，但同时改变采样布局和上下文。新训练实验可以对比网格，已有 checkpoint 的测速应先固定训练时的网格和裁剪。
+**确认实际重建尺寸。** 看计时行中的 `(H,W)` 或同帧 NPZ 的 `depth_m.shape`。3000×5000 原图若使用旧版中心裁剪，实际 DA 输入来自 1036×2072 的区域。若 checkpoint 确实重建整幅 3000×5000，横纵网格 `[4,2]` 将得到 8 张 1500×1250 子图，每张补齐后有 9720 个空间 token；`[10,6]` 则得到 60 张 500×500 子图，每张有 1296 个。较小子图能降低全局注意力的开销，但同时改变采样布局和上下文。新训练实验可以对比网格，已有 checkpoint 的测速应先固定训练时的网格和裁剪。
 
 **本机实测。** 合成 3000×5000 整帧、随机 ViT-S、固定 `[10,6]` 网格、CPU 双线程、FP32、每次一张子图，预建坐标并预热 DA 后单帧重建为 14.84 秒。在另一轮对同一组合成数组连续各导出一次，完整测试帧的 TIFF + NPZ + 三面板 PNG 从常规模式的 **10.21 秒**降到快速模式的 **1.67 秒**，PNG 解码像素逐点一致。这组导出不含采样预览和指标计算。另对学习掩码 `[10,7]`、tile `[16,16]` 的全尺寸坐标重排单测，CPU 预热后三次中位数从 617 ms 降至 42 ms，坐标逐点一致。以上是本机分项结果，目标 GPU 的吞吐、显存和低精度准确率需用实际 checkpoint 测量。[重建入口](reconstruct_real.py) · [结果导出](outputs.py)
 
@@ -208,7 +250,7 @@ inference_precision='float32',
 
 在本机 CPU FP32、随机初始化的 metric ViT-S 上，使用同一组 3 张 518×518 灰度输入，逐张推理与 batch=3 的输出最大绝对差为 **1.91×10⁻⁶ m**；等效灰度卷积与原 RGB 卷积的首层输出最大绝对差为 **4.77×10⁻⁶**。这两项验证衡量数值一致性。三通道打包方案的真实精度与目标 GPU 的训练速度尚无实测。做选择时，可在同一批通过覆盖率筛选的测试帧上，比较整图 MAE、总体及每 0.1 m 分箱的 3% 准确率，并检查深度边界附近的误差；速度记录预热后每幅大图完整训练步（含反向和更新）的耗时与峰值显存。
 
-## 直接读大图训练，让掩码随深度损失学习
+## phase 模式下让掩码随深度损失学习
 
 **可以跳过 `prepare_dataset.py`。** 默认 `training_input='raw'` 直接读取同名测量图和深度 TIFF，按同一几何配置 resize、中心裁剪，再在本次前向中分配像素。固定掩码仍是默认基线。要训练掩码，在 `settings.py` 的 `SETTINGS` 中填写数据和 DA 权重路径，并设置下面几项，然后运行 `python train.py`。
 
@@ -258,9 +300,9 @@ lr_mask=1e-3,
 每张测量图按文件名主干配对唯一的深度标签。例如，同目录有 `scene.tif` 和 `scene.png` 两种标签时，可通过 `depth_extensions` 选用实际存储深度值的格式。`depth_scale` 仍按标签的实际单位设置。原图模式改完配置即可运行。缓存模式按清单中的来源筛选；如果要纳入之前没有缓存的文件，请用新设置运行 `prepare_dataset.py`，或使用 `training_input='raw'`。独立测试和实拍使用当前 `settings.py` 选择输入文件。
 
 1. 安装适配设备的 PyTorch 和仓库依赖。在 `settings.py` 填写 `train_y`、`train_depth`、`val_y`、`val_depth`。同一场景的测量图与单通道深度 TIFF 使用同一文件名主干，二者须已配准。深度单位是米时用 `depth_scale=1`，毫米时用 `0.001`。
-2. 默认直接读原图。若希望复用磁盘缓存，可先运行 `python prepare_dataset.py`，再设 `training_input='prepared'`。缓存保存固定基础分组及坐标。使用可学习掩码时，训练从缓存还原裁剪测量，再应用当前掩码。两条入口沿用相同的灰度转换、米制单位和有效像素规则。
-3. 按所选 DA 类型填写对应的预训练权重路径，从仓库根目录运行 `python train.py`。训练入口默认逐项载入名称及形状均匹配的权重。每步使用同一幅图的全部子图；`batch_size` 控制单次 DA 前向的子图数，整帧回填后计算米制 L1 和可选的邻接梯度损失。显存紧张时可设 `batch_size=1`、`checkpoint_da_activations=True`，后者在反传时重算前向。模型选择及权重哈希见[官方权重来源](da_vendor/PROVENANCE.md)。
-4. 每轮直接从 `val_y`、`val_depth` 读取测试大图，对测量与配准深度作相同中心裁剪，在裁剪网格采样、重建和回填。实拍时在 `settings.py` 填训练产生的 `inference_checkpoint` 和 `real_dir`，运行 `python reconstruct_real.py` 即可。独立测试入口是 `python evaluate.py`，共用同一 `inference_checkpoint`。实拍和测试从权重恢复模型开关、掩码版本和种子，默认逐张子图前向。每轮实拍可设 `real_each_epoch=True`。
+2. 默认直接读原图。仅在 phase 模式下，若希望复用磁盘缓存，可先运行 `python prepare_dataset.py`，再设 `training_input='prepared'`。缓存保存固定基础分组及坐标。使用可学习掩码时，训练从缓存还原裁剪测量，再应用当前掩码。两条入口沿用相同的灰度转换、米制单位和有效像素规则。
+3. 按所选 DA 类型填写对应的预训练权重路径，从仓库根目录运行 `python train.py`。训练入口默认逐项载入名称及形状均匹配的权重。tiles 每批独立更新。以下是 phase 的行为，每步使用同一幅图的全部子图，`batch_size` 控制单次 DA 前向的子图数，整帧回填后计算米制 L1 和可选的邻接梯度损失。显存紧张时可设 `batch_size=1`、`checkpoint_da_activations=True`，后者在反传时重算前向。模型选择及权重哈希见[官方权重来源](da_vendor/PROVENANCE.md)。
+4. 每轮直接从 `val_y`、`val_depth` 读取测试大图，按配置选择全场或中心区域，连续窗口加权融合，phase 子图按坐标回填。实拍时在 `settings.py` 填训练产生的 `inference_checkpoint` 和 `real_dir`，运行 `python reconstruct_real.py` 即可。独立测试入口是 `python evaluate.py`，共用同一 `inference_checkpoint`。实拍和测试从权重恢复模型开关、掩码版本和种子，默认逐张子图前向。每轮实拍可设 `real_each_epoch=True`。
 
 ### 8 位或 32 位输入配 16 位深度真值
 
@@ -270,7 +312,7 @@ lr_mask=1e-3,
 - **输入尺度。** 在默认 `black_level=0`、`white_level=None`、`gain=1`、线性编码下，`uint8` 输入除以 255，`float32` 输入除以 1，两者分别存储为 0–255 和 0–1 时可混用。如果 32 位输入保存的是实际米值、毫米值或 0–255 浮点值，应按它的编码换算到和其他输入一致的尺度。若 32 位是整数，默认白电平取该整数类型的最大值。显式配置的 `white_level` 会作用于所有输入；`depth_scale` 只作用于真值。[输入设置](settings.py)
 - **验证范围。** 已在 CPU 用同一幅合成测量图的 `uint8` 和等值 `float32` 两种存储方式，配同一张 `uint16` 毫米真值，分别完成 ViT-S 前向、loss 计算和反向传播，两次 loss 相同。这验证了读取和监督流程。实际精度仍取决于输入保留的深度细节和配准质量。
 
-## 可选：预生成固定基础分组并检查子图
+## phase 模式可选预生成固定基础分组并检查子图
 
 在 `settings.py` 中，`expected_hw` 和 `center_crop_hw` 均按 **[高, 宽]** 填写，`phase_grid_xy=[a,b]` 按 **[横向数, 纵向数]** 填写。例如：
 
@@ -291,9 +333,7 @@ phase_grid_xy = [4, 2]
 
 ### 实拍重建的中心裁剪
 
-**实拍输入先按 `center_crop_hw=[高,宽]` 中心裁剪，再分解为子图、预测和回填。** 训练期间开启 `real_each_epoch=True` 时，每轮实拍使用该次训练配置。使用训练 checkpoint 单独运行 `reconstruct_real.py` 时，裁剪尺寸、`expected_hw` 和 `resize_before_inference_crop` 均来自所选 checkpoint 保存的配置。因此，用旧权重重建时，只修改当前 `settings.py` 的裁剪尺寸，实际仍会沿用旧值。[实拍入口](reconstruct_real.py) · [训练入口](train.py)
-
-默认 `resize_before_inference_crop=False`，直接从原图中心裁剪。例如 3000×5000 的原始测量图使用默认裁剪 1036×2072 时，左上角为零基坐标 `[982,1464]`。若 checkpoint 设置了 `resize_before_inference_crop=True` 且 `expected_hw=[1536,2500]`，则会先缩放到该尺寸，再从 `[250,214]` 裁剪。裁剪尺寸为 `None` 或旧配置缺少该字段时使用当前网格全幅；裁剪大于该网格时会报错。[裁剪实现](data.py)
+默认 `center_crop_hw=None` 重建输入全幅。指定中心区域时，先标定，再裁剪，再运行连续窗口或交错采样。训练期间每轮实拍使用本次训练配置，单独运行 `reconstruct_real.py` 时由 `inference_geometry` 决定裁剪来源。例如 3000×5000 的原图取 1036×2072 时，零基起点是 `[982,1464]`。[实拍入口](reconstruct_real.py)
 
 **核对自己的结果**：打开实拍输出的同帧 NPZ，读取 `geometry_json` 中的 `source_hw`、`resized_hw`、`crop_origin_yx` 和 `hw`，分别对应原始尺寸、裁剪前尺寸、裁剪左上角和最终尺寸。`depth_m.shape` 与米制 TIFF 的高宽都等于 `hw`。PNG 含测量图、深度图和色条，画布更宽。已用合成 57×91 TIFF 验证：裁剪 51×73 时，直接裁剪的起点为 `[3,9]`，先缩放到 56×84 再裁剪的起点为 `[2,5]`；两种模式保存的测量像素均与预期裁剪逐点一致。[保存实现](outputs.py)
 
@@ -312,6 +352,8 @@ phase_grid_xy = [4, 2]
 
 ## 两个独立模型开关
 
+在 tiles 模式中，坐标指向整个传感器。可选残差修正先在每个窗口内计算再融合。下表为旧版 phase 的顺序。
+
 | `use_coordinate_prior` | `use_refiner` | 运行路径 |
 |---|---|---|
 | False | False | 所选后端逐子图预测，按坐标回填即输出 |
@@ -321,9 +363,9 @@ phase_grid_xy = [4, 2]
 
 ### DA 和 YOLO 如何编码位置
 
-`use_coordinate_prior=False` 是默认值。两种后端都会用采样坐标将预测回填到整图；打开这个开关后，深度预测器也能直接使用每个采样像素的位置。开关关闭时，DA 仍保留 DINOv2 的位置嵌入，YOLO 仍保留骨干网络自身的空间运算。[设置](settings.py) · [取点、预测与回填](model.py)
+新训练默认 `use_coordinate_prior=True`。两种后端都会用采样坐标将预测回填到整图；打开这个开关后，深度预测器也能直接使用每个采样像素的位置。开关关闭时，DA 仍保留 DINOv2 的位置嵌入，YOLO 仍保留骨干网络自身的空间运算。[设置](settings.py) · [取点、预测与回填](model.py)
 
-**坐标系。** 设经过 resize 和中心裁剪后的大图为 `H×W`，左上角为 `(0,0)`。对每个子图像素，按它在这幅大图中的真实行列 `(y,x)` 计算两个通道 `u = 2y/max(H−1,1) − 1`、`v = 2x/max(W−1,1) − 1`，边缘补位的坐标输入置零。例如两张互补子图的左上像素位于同一采样单元，却可对应不同的原始采样点，因此它们的 `(u,v)` 可以不同。可学习掩码改变取点时，坐标随测量值按同一规则交换。这里的原点随裁剪窗口移动。[采样坐标](sampling.py) · [坐标归一化](model.py)
+**phase 坐标系。** 设经过 resize 和中心裁剪后的大图为 `H×W`，左上角为 `(0,0)`。对每个子图像素，按它在这幅大图中的真实行列 `(y,x)` 计算两个通道 `u = 2y/max(H−1,1) − 1`、`v = 2x/max(W−1,1) − 1`，边缘补位的坐标输入置零。例如两张互补子图的左上像素位于同一采样单元，却可对应不同的原始采样点，因此它们的 `(u,v)` 可以不同。可学习掩码改变取点时，坐标随测量值按同一规则交换。这里的原点随裁剪窗口移动。[采样坐标](sampling.py) · [坐标归一化](model.py)
 
 | 后端 | 网络本身的位置处理 | 打开坐标先验后的注入方式 |
 |---|---|---|
@@ -380,7 +422,9 @@ output='output/mask_medians',
 
 ## 结果与验证范围
 
-训练预览保存回填后的整图。测试和实拍导出 PNG、米制 TIFF 及 NPZ。每轮测试目录有 `metrics.json` 和 `depth_bins.png`。按真值每 0.1 m 分箱，报告每箱有效像素比例和箱内 `abs(pred−gt)/gt ≤ 0.03` 的比例，总体指标按有效像素汇总。实验对照可固定数据、权重和种子，分别训练上表四种配置。
+连续窗口路径已经在 CPU 上以随机初始化的 ViT-S 和合成数据测试。对 3672×5496 测量执行了 64 窗融合，输出为同尺寸有限 float32。用默认两张 588×812 窗口完成一次全参数更新，编码器、坐标投影、深度头均有有限非零梯度。另用小图完成训练、整幅验证、实拍入口与权重回放对照。运行 `python -m unittest discover` 可重复单元与小图集成测试。真实深度精度、边界一致性改善和目标 GPU 峰值显存需用独立场景实测。
+
+连续窗口训练预览保存当前批的第一块，文件名带零基传感器起点。phase 训练预览保存回填后的整图。测试和实拍导出 PNG、米制 TIFF 及 NPZ。每轮测试目录有 `metrics.json` 和 `depth_bins.png`。按真值每 0.1 m 分箱，报告每箱有效像素比例和箱内 `abs(pred−gt)/gt ≤ 0.03` 的比例，总体指标按有效像素汇总。实验对照可固定数据、权重和种子，分别训练上表四种配置。
 
 每轮测试的 `test/epochNNN/depth_bins.csv` 与独立测试的 `output/evaluation/depth_bins.csv` 各深度箱一行，和同目录 `metrics.json` 的 `depth_bins`、`depth_bins.png` 共用整套测试图的汇总结果。默认 0.6–9.0 m 共 84 箱，左闭右开，最后一箱含上界。
 

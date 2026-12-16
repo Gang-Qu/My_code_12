@@ -1,4 +1,4 @@
-"""Run fixed-mask reconstruction on native-sized real measurements."""
+"""Reconstruct calibrated measurements with native tiles or a legacy phase model."""
 from datetime import datetime
 from time import perf_counter
 import json
@@ -6,11 +6,13 @@ from pathlib import Path
 
 import torch
 
-from data import configured_extensions, image_files, measurement, resize_measurement, center_region
+from data import (configured_extensions, image_files, measurement, resize_measurement,
+                  center_region, apply_sensor_crop)
 from model import DepthModel, load_matching_tensors
 from outputs import save_result
 from sampling import RULE, LEGACY_RULE, LEARNED_RULE
-from settings import SETTINGS
+from settings import SETTINGS, tiled, validate_spatial
+from tile_inference import tile_plan, tiled_predict
 
 CHECKPOINT = None  # legacy script override; prefer settings.py inference_checkpoint
 
@@ -22,7 +24,7 @@ def inference_options(settings):
 
 
 @torch.no_grad()
-def reconstruct(net, y, c, device, return_coords=False):
+def reconstruct(net, y, c, device, return_coords=False, *, meta=None):
     image = torch.from_numpy(y).to(device)
     precision = c.get('inference_precision', 'float32')
     if precision not in ('float32', 'float16', 'bfloat16'):
@@ -38,6 +40,15 @@ def reconstruct(net, y, c, device, return_coords=False):
     if type(chunk) is not int or chunk < 1:
         raise ValueError('inference_batch_size must be a positive integer')
     with torch.autocast(device_type=image.device.type, enabled=amp, dtype=getattr(torch, precision)):
+        if tiled(c):
+            validate_spatial(c)
+            if return_coords:
+                raise ValueError('tiles uses tile_plan, not a phase coordinate array')
+            if meta is None and (c.get('sensor_hw') or c.get('sim_origin_xy') or c.get('real_origin_xy')):
+                raise ValueError('Pass meta with sensor_origin_yx and sensor_hw for cropped measurements')
+            origin = (0, 0) if meta is None else meta['sensor_origin_yx']
+            sensor = y.shape if meta is None else meta['sensor_hw']
+            return tiled_predict(net, image, c, origin, sensor).cpu().numpy()
         result = net.forward_frame(image, chunk, return_coords=return_coords)
     z = result[0] if return_coords else result
     if not z.isfinite().all():
@@ -47,12 +58,18 @@ def reconstruct(net, y, c, device, return_coords=False):
 
 
 def sampling_rule(c):
+    if tiled(c):
+        return 'native-sensor-tiles-v1'
     if c['phase_mask_mode'] == 'learned':
         return LEARNED_RULE
     return RULE if 'phase_grid_xy' in c else LEGACY_RULE
 
 
 def geometry(y, c, meta=None):
+    if tiled(c):
+        return {**(meta or {}), 'hw': list(y.shape), 'rule': sampling_rule(c),
+                'tile_plan': tile_plan(y.shape, c),
+                'coordinate_origin': 'sensor top-left, zero-based y,x. Window starts relative to ROI.'}
     return {'hw': list(y.shape), **(meta or {}),
             'rule': sampling_rule(c),
             'phase_grid_xy': c.get('phase_grid_xy', [4, 2]),
@@ -60,15 +77,19 @@ def geometry(y, c, meta=None):
 
 
 def run_real(net, c, folder, device):
+    validate_spatial(c)
     net.eval()
     extensions = configured_extensions(c, 'real_image_extensions')
     for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
         start = perf_counter()
-        y, valid = measurement(image, c, real=True)
+        sensor_meta = {} if tiled(c) else None
+        y, valid = measurement(image, c, real=True, sensor_meta=sensor_meta)
         source_hw = y.shape
         if c.get('resize_before_inference_crop', False):
             y, valid = resize_measurement(y, valid, c['expected_hw'])
         region, meta = center_region(source_hw, y.shape, c)
+        if sensor_meta is not None:
+            apply_sensor_crop(meta, sensor_meta)
         y = y[region]
         valid = valid[region]
         meta['usable_fraction'] = float(valid.mean())
@@ -79,7 +100,7 @@ def run_real(net, c, folder, device):
         print(f"[real] {image.name} linear min/mean/max={y.min():.5g}/{y.mean():.5g}/{y.max():.5g}, "
               f"usable={valid.mean():.2%}", flush=True)
         ready = perf_counter()
-        z = reconstruct(net, y, c, device)
+        z = reconstruct(net, y, c, device, meta=meta) if tiled(c) else reconstruct(net, y, c, device)
         inferred = perf_counter()
         save_result(folder, f'{i:04d}_{image.stem}', y, z, geometry(y, c, meta), c, measurement_valid=valid)
         if c.get('profile_reconstruction'):
@@ -109,6 +130,50 @@ def load_checkpoint(path, device, *, strict=True, report_path=None):
     return net.to(device).eval(), dict(ck['config'])
 
 
+def resolve_inference_geometry(net, config, settings):
+    """Separate checkpoint architecture from selection of the current physical ROI."""
+    source = settings.get('inference_geometry', 'auto')
+    if source not in ('auto', 'settings', 'checkpoint'):
+        raise ValueError("inference_geometry must be 'auto', 'settings' or 'checkpoint'")
+    old_tiles = tiled(config)
+    current = source == 'settings' or (source == 'auto' and old_tiles)
+    if current:
+        if old_tiles != tiled(settings):
+            if source != 'settings':
+                raise ValueError("Changing sampling mode requires inference_geometry='settings' "
+                                 "or choose 'checkpoint' to replay the saved geometry.")
+            print('[geometry] 跨采样方式推理仅作对照，建议用相同采样模式重新训练。', flush=True)
+            if config.get('use_coordinate_prior'):
+                raise ValueError('Checkpoint coordinate prior is incompatible with a change between '
+                                 'phase and tiles. Fine-tune in the target mode first.')
+        for key in ('spatial_mode', 'expected_hw', 'resize_before_inference_crop',
+                    'center_crop_hw', 'tile_hw', 'overlap_hw'):
+            if key in settings:
+                config[key] = settings[key]
+        if source == 'settings' or settings.get('sensor_hw') is not None:
+            config['sensor_hw'] = settings.get('sensor_hw')
+        if tiled(config):
+            config['phase_mask_mode'] = 'fixed'
+        elif config['phase_mask_mode'] == 'learned':
+            for key in ('phase_grid_xy', 'phase_mask_seed', 'mask_tile_hw'):
+                if config[key] != settings[key]:
+                    raise ValueError(f'{key} cannot change for a learned phase mask')
+        else:
+            grid = settings['phase_grid_xy']
+            if (len(grid) != 2 or any(type(n) is not int or n <= 0 for n in grid)
+                    or type(settings['phase_mask_seed']) is not int or settings['phase_mask_seed'] < 0):
+                raise ValueError('Check phase_grid_xy and phase_mask_seed for fixed phase inference')
+            net.grid_xy = tuple(grid)
+            net.mask_seed = settings['phase_mask_seed']
+            config.update(phase_grid_xy=list(grid), phase_mask_seed=net.mask_seed)
+    config['inference_geometry'] = 'settings' if current else 'checkpoint'
+    validate_spatial(config)
+    layout = (f"tile_hw={config['tile_hw']} overlap_hw={config['overlap_hw']}" if tiled(config)
+              else f"phase_grid_xy={config.get('phase_grid_xy', [4, 2])}")
+    print(f"[geometry] {config['inference_geometry']} {sampling_rule(config)} "
+          f"center_crop_hw={config.get('center_crop_hw')} {layout}", flush=True)
+
+
 def inference_model(settings, report_path):
     path = settings.get('inference_checkpoint') or CHECKPOINT
     strict = settings['strict_inference_weights']
@@ -118,8 +183,12 @@ def inference_model(settings, report_path):
         for key in ('real_camera_profile', 'real_origin_xy', 'real_black_dn', 'real_dn_per_unit',
                     'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile'):
             config[key] = settings.get(key, SETTINGS[key])
+        if settings.get('inference_geometry') == 'settings' or settings.get('sim_origin_xy') is not None:
+            config['sim_origin_xy'] = settings.get('sim_origin_xy')
+        resolve_inference_geometry(net, config, settings)
         return net, config, Path(path).stem
     config = dict(settings, checkpoint=None, strict_weight_load=strict)
+    validate_spatial(config)
     net = DepthModel(config).to(config['device']).eval()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(net.weight_load, indent=2, ensure_ascii=False), encoding='utf8')

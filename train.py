@@ -1,6 +1,7 @@
-"""Train depth only. A shuffled training example contains one complete fixed partition."""
+"""Depth training on independent native tile batches or full interleaved partitions."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import hashlib
 from time import perf_counter
 import json
 import shutil
@@ -19,7 +20,8 @@ from outputs import save_result
 from prepare_dataset import digest, signature
 from reconstruct_real import geometry, run_real, sampling_rule
 from sampling import LEGACY_RULE, RULE, restore
-from settings import SETTINGS
+from settings import SETTINGS, tiled, validate_spatial
+from tile_training import training_windows, overlap_loss
 
 
 def optimizer_for(net, c):
@@ -130,18 +132,35 @@ def audit_training_rows(rows, c, raw):
     return [cached_frame_info(r, c) for r in rows]
 
 
+def _sample_id(path):
+    """Cheap byte-identical candidate filter before SHA256 on large raw frames."""
+    size = path.stat().st_size
+    sample = hashlib.blake2b(digest_size=16)
+    with path.open('rb') as f:
+        for offset in (0, size//2, max(0, size-8192)):
+            f.seek(offset)
+            sample.update(f.read(8192))
+    return size, sample.digest()
+
+
 def check_split_overlap(rows, pairs, c, raw, prefiltered):
     # Identical file contents must have equal lengths. Decode labels only when
     # a byte-for-byte match could involve a frame excluded from supervision.
-    sizes = {image.stat().st_size for image, _ in pairs}
+    # Equal files always have the same samples. Only the full digest decides a match.
+    candidates = {image: _sample_id(image) for image, _ in pairs} if raw else {}
+    sizes = {key[0] for key in candidates.values()}
+    sample_ids = set(candidates.values())
     matches = {}
-    candidate_sizes = set() if raw else sizes
+    candidate_ids = set()
     for row in rows:
         if raw:
             size = row['image'].stat().st_size
             if size not in sizes:
                 continue
-            candidate_sizes.add(size)
+            identifier = _sample_id(row['image'])
+            if identifier not in sample_ids:
+                continue
+            candidate_ids.add(identifier)
             key = digest(row['image'])
         else:
             key = row['sha256']
@@ -149,7 +168,7 @@ def check_split_overlap(rows, pairs, c, raw, prefiltered):
     if not matches:
         return
     for image, depth in pairs:
-        if image.stat().st_size not in candidate_sizes:
+        if raw and candidates[image] not in candidate_ids:
             continue
         group = matches.get(digest(image))
         if not group:
@@ -200,6 +219,25 @@ def training_frames(rows, order, c, raw, filter_frame, threshold):
             started = perf_counter()
 
 
+def optimization_batches(frames, c, epoch):
+    """Decode a frame once. Only transfer the current crops to the training device."""
+    for idx, frame, wait in frames:
+        if frame is None or not tiled(c):
+            yield idx, frame, wait
+            continue
+        start = perf_counter()
+        y, gt, valid, meta = frame
+        oy, ox = meta['sensor_origin_yx']
+        h, w = c['tile_hw']
+        for origins in training_windows(valid, c, epoch, idx):
+            regions = [np.s_[r:r+h, x:x+w] for r, x in origins]
+            crops = tuple(np.stack([array[region] for region in regions]) for array in (y, gt, valid))
+            info = dict(meta, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
+            yield idx, (*crops, info), wait + (perf_counter() - start)
+            wait = 0.
+            start = perf_counter()
+
+
 class TrainingStepTimer:
     def __init__(self, device, read_wait):
         self.device = device
@@ -233,7 +271,7 @@ def show_progress(epoch, epochs, step, steps, loss, metrics=None):
         detail = (f' test_MAE={mae:.4f} acc3%={acc:.1%}' if mae is not None else ' test=n/a')
     else:
         detail = ''
-    right = f'epoch={epoch}/{epochs} frame={step}/{steps} {100*step/steps:.0f}%'
+    right = f'epoch={epoch}/{epochs} step={step}/{steps} {100*step/steps:.0f}%'
     if len(left + detail + right) + 2 <= width or not tty:
         left += detail
     gap = max(1, width-len(left)-len(right)) if tty else 2
@@ -243,6 +281,14 @@ def show_progress(epoch, epochs, step, steps, loss, metrics=None):
 
 
 def train(c):
+    validate_spatial(c, training=True)
+    native = tiled(c)
+    batches_per_frame = c.get('train_batches_per_frame', 1) if native else 1
+    if native:
+        print(f"[tiles] tile_hw={c['tile_hw']} overlap_hw={c['overlap_hw']} "
+              f"batch_size={c['batch_size']} updates/frame={batches_per_frame} "
+              f"overlap_loss_weight={c.get('overlap_loss_weight', .05)} sensor_xy={c['use_coordinate_prior']} "
+              f"center_crop_hw={c['center_crop_hw']}", flush=True)
     export_every = c.get('test_export_every', 1)
     if type(export_every) is not int or export_every < 1:
         raise ValueError('test_export_every must be a positive integer')
@@ -286,9 +332,12 @@ def train(c):
         net.train()
         empty_indices = set()
         step = 0
+        sums = {}
+        tile_count = pair_count = 0
         order = torch.randperm(len(rows)).tolist()
         check_frame = not audit_enabled and epoch == 1
-        for idx, frame, read_wait in training_frames(rows, order, c, raw_input, check_frame, threshold):
+        frames = training_frames(rows, order, c, raw_input, check_frame, threshold)
+        for idx, frame, read_wait in optimization_batches(frames, c, epoch):
             if frame is None:
                 empty_indices.add(idx)
                 continue
@@ -296,7 +345,7 @@ def train(c):
             y, gt, valid = (torch.from_numpy(a).to(device) for a in frame[:3])
             if raw_input:
                 meta = frame[3]
-                hw = tuple(y.shape)
+                hw = tuple(y.shape[-2:])
             else:
                 hw = tuple(rows[idx]['hw'])
                 coords = torch.from_numpy(frame[3]).to(device)
@@ -309,13 +358,27 @@ def train(c):
             if timer:
                 timer.mark('transfer_and_prepare')
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
-                if sample_online:
+                if native:
+                    starts = meta['window_origins_yx']
+                    pred = net.forward_tiles(y, starts, meta['sensor_hw'])
+                elif sample_online:
                     pred = net.forward_frame(y, c['batch_size'])
                 else:
                     pred = net(y, coords, hw, c['batch_size'])
             if timer:
                 timer.mark('forward')
-            terms = loss_terms(pred[None], gt[None], valid[None], c)
+            if native:
+                terms = loss_terms(pred, gt, valid, c)
+                tile_count += len(starts)
+                weight = c.get('overlap_loss_weight', .05)
+                if weight > 0:
+                    pair_count += len(starts) // 2
+                    terms['overlap_l1'] = overlap_loss(pred, valid, starts)
+                    terms['loss'] = terms['loss'] + weight * terms['overlap_l1']
+                for name, value in terms.items():
+                    sums[name] = sums.get(name, 0.) + value.detach()
+            else:
+                terms = loss_terms(pred[None], gt[None], valid[None], c)
             if timer:
                 timer.mark('loss')
             scaler.scale(terms['loss']).backward()
@@ -329,16 +392,22 @@ def train(c):
                 timer.mark('optimizer')
             last_loss = terms['loss'].detach()
             if sys.stdout.isatty():
-                show_progress(epoch, c['epochs'], step, len(rows)-len(empty_indices), last_loss.item())
+                show_progress(epoch, c['epochs'], step, (len(rows)-len(empty_indices))*batches_per_frame, last_loss.item())
             if step == 1 or step % c['train_save_every'] == 0:
-                raw = (y if sample_online else restore(y, coords, hw)).cpu().numpy()
-                save_result(run/'train', f'epoch{epoch:03d}_iter{step:06d}', raw,
-                            pred.detach().cpu().numpy(), geometry(raw, c, meta if raw_input else None), c, gt.cpu().numpy(), save_arrays=False)
+                name = f'epoch{epoch:03d}_iter{step:06d}'
+                if native:
+                    r, x = starts[0]
+                    save_result(run/'train', f'{name}_y{r}_x{x}', frame[0][0],
+                                pred[0].detach().cpu().numpy(), {}, c, frame[1][0], save_arrays=False)
+                else:
+                    raw = (y if sample_online else restore(y, coords, hw)).cpu().numpy()
+                    save_result(run/'train', name, raw, pred.detach().cpu().numpy(),
+                                geometry(raw, c, meta if raw_input else None), c, gt.cpu().numpy(), save_arrays=False)
             if timer:
                 timer.mark('progress_and_preview')
                 profiled += 1
-                a, b = net.grid_xy
-                n = a*b
+                a, b = (1, 1) if native else net.grid_xy
+                n = len(starts) if native else a*b
                 ph, pw = (hw[0]+b-1)//b, (hw[1]+a-1)//a
                 chunk = c['batch_size']
                 chunks = (n + chunk - 1) // chunk
@@ -350,6 +419,11 @@ def train(c):
                               prefetch=c.get('train_prefetch', False), seconds=timer.times,
                               total_s=sum(timer.times.values()))
                 record[f'freeze_{net.backend}'] = net.freeze_depth
+                if native:
+                    record.pop('phase_grid_xy')
+                    record.pop('phase_mask_mode')
+                    record.update(spatial_mode='tiles', sensor_hw=meta['sensor_hw'],
+                                  window_origins_yx=starts, frame_hw=meta['hw'])
                 record[f'checkpoint_{net.backend}_activations'] = net.checkpoint_activations
                 if net.backend == 'da':
                     record.update(encoder=c['encoder'], da_chunks=chunks,
@@ -370,8 +444,13 @@ def train(c):
             (run / 'skipped_train.json').write_text(json.dumps(skipped, indent=2), encoding='utf8')
         if empty_indices:
             rows = [row for i, row in enumerate(rows) if i not in empty_indices]
-        if not rows:
+        if not rows or not step:
             raise ValueError(no_supervision)
+        if native:
+            summary = dict(epoch=epoch, updates=step, windows=tile_count, overlapping_pairs=pair_count,
+                           **{key: value.item()/step for key, value in sums.items()})
+            with (run / 'tile_training.jsonl').open('a', encoding='utf8') as stream:
+                stream.write(json.dumps(summary, allow_nan=False) + '\n')
         path = run / 'checkpoints' / f'epoch_{epoch:03d}.pt'
         torch.save(dict(model=net.state_dict(), config=c, rule=sampling_rule(c), epoch=epoch), path)
         result = evaluate(net, c, pairs, run/'test'/f'epoch{epoch:03d}', device, epoch,
@@ -380,7 +459,7 @@ def train(c):
             skipped_val = result['skipped_frames']
             excluded = set(skipped_val)
             pairs = [pair for pair in pairs if str(pair[1]) not in excluded]
-        show_progress(epoch, c['epochs'], len(rows), len(rows), last_loss.item(), result)
+        show_progress(epoch, c['epochs'], step, step, last_loss.item(), result)
         if c['real_each_epoch']:
             run_real(net, c, run/'real'/f'epoch{epoch:03d}', device)
     return run

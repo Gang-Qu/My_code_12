@@ -4,26 +4,28 @@ import numpy as np
 import torch
 from PIL import Image
 import tifffile
-from settings import SETTINGS
+from settings import SETTINGS, tiled
 
 TIFF_EXT = {'.tif', '.tiff'}
 EXT = TIFF_EXT | {'.png', '.jpg', '.jpeg', '.bmp'}
-def read_array(path, *, check_camera_units=False):
+def read_array(path, *, check_camera_units=False, sensor_tags=None):
     path=Path(path)
     if path.suffix.lower() in ('.tif','.tiff'):
         with tifffile.TiffFile(path) as f:
             if len(f.pages)!=1:raise ValueError(f'Expected one image, not multipage TIFF: {path}')
-            meta = ((f.shaped_metadata or [{}])[0] or {}) if check_camera_units else {}
-            if meta.get('units') == 'DN':
+            meta = ((f.shaped_metadata or [{}])[0] or {}) if check_camera_units or sensor_tags is not None else {}
+            if check_camera_units and meta.get('units') == 'DN':
                 raise ValueError(f'{path}: tagged detector DN data. Set sim_camera_profile for a simulated '
                                  'camera_uint16 folder or real_camera_profile for real inference.')
+            if sensor_tags is not None:
+                sensor_tags.update(meta)
             return f.pages[0].asarray()
     with Image.open(path) as im:
         if im.mode == "P":
             im = im.convert("RGB")
         return np.asarray(im)
 
-def measurement(path, c, *, real=False):
+def measurement(path, c, *, real=False, sensor_meta=None):
     profile = c.get('real_camera_profile' if real else 'sim_camera_profile')
     manual = real and (c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)
     if manual and profile:
@@ -32,13 +34,18 @@ def measurement(path, c, *, real=False):
         from camera_input import decode_dn
         if c['input_encoding'] != 'linear' or c['black_level'] != 0 or c['white_level'] is not None or c['gain'] != 1:
             raise ValueError('Calibrated DN requires linear inputs, black_level=0, white_level=None and gain=1')
-        return decode_dn(path, c, real=real)
-    a = read_array(path, check_camera_units=True)
+        return decode_dn(path, c, real=real, sensor_meta=sensor_meta)
+    tags = {} if sensor_meta is not None else None
+    a = read_array(path, check_camera_units=True, sensor_tags=tags)
     if real and (a.dtype == np.uint16 or (a.dtype.kind == 'f' and np.nanmax(a) > 10)):
         import warnings
         warnings.warn(f'{path}: no real_camera_profile, using legacy intensity scaling. '
                       'Set the camera profile for raw DN.', stacklevel=2)
-    return convert_measurement(a, c, path)
+    y, valid = convert_measurement(a, c, path)
+    if sensor_meta is not None:
+        from camera_input import sensor_geometry
+        sensor_meta.update(sensor_geometry(path, y.shape, c, tags, real=real))
+    return y, valid
 
 def convert_measurement(a, c, path):
     dtype=a.dtype
@@ -108,6 +115,17 @@ def center_region(source_hw, resized_hw, c):
                         crop_origin_yx=[r, col], hw=[ch,cw])
 
 
+def apply_sensor_crop(meta, sensor_meta):
+    """Keep the file-relative crop and record its absolute sensor position separately."""
+    if meta['source_hw'] != meta['resized_hw']:
+        raise ValueError('Native tiles require expected_hw=None. Resizing changes the PSF scale.')
+    origin = [a+b for a, b in zip(sensor_meta['sensor_origin_yx'], meta['crop_origin_yx'])]
+    hw = sensor_meta['sensor_hw']
+    if any(i < 0 or i+n > limit for i, n, limit in zip(origin, meta['hw'], hw)):
+        raise ValueError(f"Crop sensor_origin_yx={origin}, hw={meta['hw']} outside sensor_hw={hw}")
+    meta.update(sensor_hw=list(hw), sensor_origin_yx=origin)
+
+
 def configured_extensions(config, key):
     values = config.get(key, SETTINGS[key])
     if isinstance(values, str):
@@ -158,7 +176,8 @@ def keep_training_frame(info, threshold):
 
 
 def read_pair(image, depth, c, training=False, audit=None):
-    y, valid = measurement(image, c)
+    sensor_meta = {} if tiled(c) else None
+    y, valid = measurement(image, c, sensor_meta=sensor_meta)
     source_hw = y.shape
     z = read_array(depth).astype(np.float32) * c['depth_scale']
     if audit is not None:
@@ -175,6 +194,8 @@ def read_pair(image, depth, c, training=False, audit=None):
     in_range = np.isfinite(z) & (z >= c['depth_min']) & (z <= c['depth_max']) & (z > 0)
     valid = valid & in_range
     region, meta = center_region(source_hw, y.shape, c)
+    if sensor_meta is not None:
+        apply_sensor_crop(meta, sensor_meta)
     meta.update(depth_in_range_percent=100 * int(in_range[region].sum()) / in_range[region].size,
                 supervised_pixels=int(valid[region].sum()))
     if audit is not None:

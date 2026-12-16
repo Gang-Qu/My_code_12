@@ -8,7 +8,7 @@ import numpy as np
 
 from data import configured_extensions, paired_files, read_pair, keep_training_frame, train_depth_threshold
 from sampling import RULE, fixed_coords, gather
-from settings import SETTINGS
+from settings import SETTINGS, tiled
 from depth_audit import write_audit
 from prep_preview import previews
 
@@ -35,6 +35,8 @@ def digest(path):
 
 
 def prepare(c):
+    if tiled(c):
+        raise ValueError("spatial_mode='tiles' 请直接运行 train.py，prepare_dataset.py 仅用于 phase 缓存")
     threshold = train_depth_threshold(c)
     manifest = dict(min_train_depth_percent=threshold, rule=RULE, preprocessing=signature(c), train=[], skipped_train=[])
     manifest['input_formats'] = {key: sorted(configured_extensions(c, key))

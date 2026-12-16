@@ -9,12 +9,13 @@ from data import keep_training_frame, paired_files, read_pair, train_depth_thres
 from metrics import EpochStats
 from outputs import plot_test_bins, save_result
 from reconstruct_real import inference_model, inference_options, geometry, reconstruct
-from settings import SETTINGS
+from settings import SETTINGS, tiled, validate_spatial
 from prep_preview import previews
 from sampling import gather
 
 
 def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_images=True):
+    validate_spatial(c)
     threshold = train_depth_threshold(c)
     net.eval()
     stats = EpochStats(c)
@@ -28,8 +29,10 @@ def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_ima
             skipped.append(str(label))
             continue
         ready = perf_counter()
-        show_mask = export_images and not rows and c.get('save_sampling_preview', False)
-        if show_mask:
+        show_mask = not tiled(c) and export_images and not rows and c.get('save_sampling_preview', False)
+        if tiled(c):
+            pred = reconstruct(net, y, c, device, meta=meta)
+        elif show_mask:
             pred, coords = reconstruct(net, y, c, device, return_coords=True)
         else:
             pred = reconstruct(net, y, c, device)

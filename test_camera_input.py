@@ -63,7 +63,7 @@ class CameraInputTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'real_origin_xy'):
             measurement(self.raw, self.cfg, real=True)
         c = dict(self.cfg, center_crop_hw=(6, 8), real_origin_xy=[7,4])
-        with patch('reconstruct_real.reconstruct', side_effect=lambda net,y,c,device: y*2):
+        with patch('reconstruct_real.reconstruct', side_effect=lambda net,y,c,device,**kw: y*2):
             from unittest.mock import Mock
             run_real(Mock(), c, self.root/'result', 'cpu')
         with np.load(self.root/'result/0000_real.npz') as f:
@@ -104,7 +104,7 @@ class CameraInputTest(unittest.TestCase):
         np.testing.assert_array_equal(measurement(self.raw, c, real=True)[0], [[0,.5,1]])
         with self.assertRaisesRegex(ValueError, 'not both'):
             measurement(self.raw, dict(c,real_camera_profile=self.profile),real=True)
-        ck = dict(c, real_camera_profile='old.json', center_crop_hw=[10, 14])
+        ck = dict(c, spatial_mode='phase', real_camera_profile='old.json', center_crop_hw=[10, 14])
         with patch('reconstruct_real.load_checkpoint', return_value=(None, ck)):
             _, restored, _ = inference_model(dict(self.cfg, inference_checkpoint='trained.pt'), None)
         self.assertEqual(restored['real_camera_profile'], str(self.profile))

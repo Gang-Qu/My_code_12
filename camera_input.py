@@ -58,7 +58,41 @@ def _repair(y, valid, repair):
             y[sy[keep], sx[keep]] = np.nanmedian(samples[keep], axis=1)
 
 
-def decode_dn(path, c, *, real):
+def sensor_geometry(path, shape, c, tags, *, real, profile_hw=()):
+    """Resolve a native file's 1-based (x,y) into an absolute sensor (row,col)."""
+    def agree(*sources):
+        first = None
+        for name, value in sources:
+            if value is None:
+                continue
+            if (not isinstance(value, (list, tuple)) or len(value) != 2 or
+                    any(type(n) is not int or n < 1 for n in value)):
+                raise ValueError(f'{path}: {name}={value!r} must contain two positive integers')
+            if first is not None and tuple(value) != first[1]:
+                raise ValueError(f'{path}: {name}={value} conflicts with {first[0]}={first[1]}')
+            first = name, tuple(value)
+        return first[1] if first else None
+
+    key = 'real_origin_xy' if real else 'sim_origin_xy'
+    hw = agree(('TIFF sensor_hw', tags.get('sensor_hw')), ('camera sensor_hw', profile_hw or None),
+               ('sensor_hw', c.get('sensor_hw')))
+    xy = agree(('TIFF origin_xy', tags.get('origin_xy')), (key, c.get(key)))
+    if hw is None:
+        if xy is not None and xy != (1, 1):
+            raise ValueError(f'{path}: origin_xy={xy} describes a crop. Set sensor_hw=[height,width].')
+        hw = tuple(shape)
+    if xy is None:
+        if tuple(shape) != hw:
+            raise ValueError(f'{path}: file shape {shape} differs from sensor_hw={hw}. '
+                             f'Specify {key}=[x,y] starting at 1 for a native crop.')
+        xy = (1, 1)
+    start = [xy[1]-1, xy[0]-1]
+    if any(i+n > limit for i, n, limit in zip(start, shape, hw)):
+        raise ValueError(f'{path}: origin_xy={xy} and file shape {shape} exceed sensor_hw={hw}')
+    return dict(sensor_hw=list(hw), sensor_origin_yx=start)
+
+
+def decode_dn(path, c, *, real, sensor_meta=None):
     """Return linear sensor intensity and a mask for original usable samples."""
     profile = c.get('real_camera_profile' if real else 'sim_camera_profile')
     if profile:
@@ -93,22 +127,27 @@ def decode_dn(path, c, *, real):
         if page.dtype.kind not in 'uf':
             raise ValueError(f'{path}: expected unsigned or floating sensor DN')
         y = page.asarray().astype(np.float32, copy=False)
-    origin = c.get('real_origin_xy') if real else None
-    if origin is not None and 'origin_xy' in meta and tuple(origin) != tuple(meta['origin_xy']):
-        raise ValueError(f'{path}: real_origin_xy conflicts with the recorded origin_xy')
-    if origin is None:
-        origin = meta.get('origin_xy')
-    if hw and y.shape != hw and origin is None:
-        raise ValueError(f'{path}: shape {y.shape} differs from sensor_hw={hw}. '
-                         'For an unscaled sensor crop, specify real_origin_xy=(x,y) starting at 1.')
-    if origin is None:
-        origin = (1, 1)
-    if len(origin) != 2 or any(type(n) is not int or n < 1 for n in origin):
-        raise ValueError(f'{path}: expected 1-based integer origin_xy, got {origin}')
-    x, r = origin[0]-1, origin[1]-1
     h, w = y.shape
-    if hw and (r+h > hw[0] or x+w > hw[1] or tuple(meta.get('sensor_hw', hw)) != hw):
-        raise ValueError(f'{path}: sensor ROI {origin}, {y.shape} incompatible with {hw}')
+    if sensor_meta is not None:
+        sensor_meta.update(sensor_geometry(path, y.shape, c, meta, real=real, profile_hw=hw))
+        r, x = sensor_meta['sensor_origin_yx']
+    else:
+        # Legacy phase mode does not require a full sensor size for a scalar calibration.
+        origin = c.get('real_origin_xy') if real else None
+        if origin is not None and 'origin_xy' in meta and tuple(origin) != tuple(meta['origin_xy']):
+            raise ValueError(f'{path}: real_origin_xy conflicts with the recorded origin_xy')
+        if origin is None:
+            origin = meta.get('origin_xy')
+        if hw and y.shape != hw and origin is None:
+            raise ValueError(f'{path}: shape {y.shape} differs from sensor_hw={hw}. '
+                             'For an unscaled sensor crop, specify real_origin_xy=(x,y) starting at 1.')
+        if origin is None:
+            origin = (1, 1)
+        if len(origin) != 2 or any(type(n) is not int or n < 1 for n in origin):
+            raise ValueError(f'{path}: expected 1-based integer origin_xy, got {origin}')
+        x, r = origin[0]-1, origin[1]-1
+        if hw and (r+h > hw[0] or x+w > hw[1] or tuple(meta.get('sensor_hw', hw)) != hw):
+            raise ValueError(f'{path}: sensor ROI {origin}, {y.shape} incompatible with {hw}')
     repair = ~np.isfinite(y)
     if repair.all():
         raise ValueError(f'{path}: no finite detector measurements')

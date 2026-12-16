@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from torch.nn import functional as F
 
 from data import model_input
+from settings import tiled
 from sampling import LEARNED_RULE, LearnedMask, fixed_coords, restore
 from yolo_depth import build_yolo, official_state, predict_yolo
 
@@ -118,6 +119,10 @@ def load_training_weights(net, c):
             if backend == 'da' and mode == 'metric' and saved.get('metric_max_depth') != c['metric_max_depth']:
                 differences.append('metric_max_depth')
             skip_prefixes = ('coord_embed.',) if other_backend else ()
+            if (tiled(saved) != tiled(c) and saved.get('use_coordinate_prior')
+                    and c.get('use_coordinate_prior')):
+                differences.append('coordinate prior (sensor vs crop coordinates)')
+                skip_prefixes += ('coord_embed.',)
             if c['phase_mask_mode'] == 'learned' and (
                 state.get('rule') != LEARNED_RULE or any(
                     saved.get(k) != c[k] for k in ('phase_mask_seed', 'phase_grid_xy', 'mask_tile_hw')
@@ -266,6 +271,30 @@ class DepthModel(nn.Module):
                 depth = self.predict_parts(y, pos, hw)
             preds.append(depth)
         return torch.cat(preds)
+
+    def forward_tiles(self, parts, origins_yx, sensor_hw):
+        """One batch of contiguous windows. Coordinates refer to physical sensor pixels."""
+        if parts.ndim != 3 or len(origins_yx) != len(parts):
+            raise ValueError('forward_tiles expects [B,H,W] and one sensor origin per window')
+        _, h, w = parts.shape
+        sh, sw = sensor_hw
+        if any(y < 0 or x < 0 or y+h > sh or x+w > sw for y, x in origins_yx):
+            raise ValueError(f'Window {(h,w)} at {origins_yx} outside sensor_hw={sensor_hw}')
+        coords = None
+        if self.coord_embed is not None:
+            # Build coordinates only for this batch, never a full [H,W,2] sensor grid.
+            start = torch.as_tensor(origins_yx, device=parts.device, dtype=torch.float32)
+            y = torch.arange(h, device=parts.device)[None, :, None] + start[:, 0, None, None]
+            x = torch.arange(w, device=parts.device)[None, None, :] + start[:, 1, None, None]
+            coords = torch.stack(torch.broadcast_tensors(y, x), dim=-1)
+        if self.checkpoint_activations and self.training and torch.is_grad_enabled():
+            depth = checkpoint(self.predict_parts, parts, coords, sensor_hw, use_reentrant=False)
+        else:
+            depth = self.predict_parts(parts, coords, sensor_hw)
+        if self.refiner is not None:
+            delta = self.refiner(torch.stack((depth, parts), dim=1))
+            depth = depth + delta[:, 0].float()
+        return depth
 
     def _base_coords(self, hw, device):
         key = (tuple(hw), self.mask_seed, self.grid_xy)

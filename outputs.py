@@ -96,8 +96,10 @@ def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True,measurement_valid=N
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     if save_arrays:
         tifffile.imwrite(folder/(name+'_depth_m.tiff'),z.astype(np.float32, copy=False),photometric='minisblack')
-        metadata = dict(g, phase_mask_mode=c.get('phase_mask_mode', 'regular'),
-                        phase_mask_seed=c.get('phase_mask_seed'))
+        metadata = dict(g)
+        if 'tile_plan' not in g:
+            metadata.update(phase_mask_mode=c.get('phase_mask_mode', 'regular'),
+                            phase_mask_seed=c.get('phase_mask_seed'))
         arrays = dict(measurement=y, depth_m=z, geometry_json=np.asarray(json.dumps(metadata)))
         if gt is not None:arrays['gt_m']=gt
         if measurement_valid is not None:

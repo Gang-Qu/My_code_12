@@ -51,13 +51,13 @@ class DepthFilterTests(unittest.TestCase):
                 with self.subTest(training=training):
                     with self.assertRaisesRegex(ValueError, r'expected_hw=None.*y.tiff.*z.tiff.*depth_gt'):
                         read_pair(image, label, c, training=training)
-                    explicit = dict(c, expected_hw=[8, 10])
+                    explicit = dict(c, spatial_mode='phase', expected_hw=[8, 10])
                     y, gt, _, _ = read_pair(image, label, explicit, training=training)
                     self.assertEqual(y.shape, (8, 10) if training else (10, 12))
                     self.assertEqual(gt.shape, y.shape)
 
     def fixture(self, root):
-        c = dict(SETTINGS, dataset_audit=True, min_train_depth_percent=0, prepared_dir=str(root/'prep'), output=str(root/'out'),
+        c = dict(SETTINGS, spatial_mode='phase', dataset_audit=True, min_train_depth_percent=0, prepared_dir=str(root/'prep'), output=str(root/'out'),
                  da_weights=str(root/'da.pt'), expected_hw=None, center_crop_hw=None, depth_min=.5, depth_max=5.,
                  device='cpu', epochs=1, freeze_da=True, use_refiner=True,
                  save_sampling_preview=False)

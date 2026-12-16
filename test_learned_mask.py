@@ -72,7 +72,7 @@ class LearnableRoutingTest(unittest.TestCase):
         torch.set_num_threads(2)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            c = dict(SETTINGS, training_input='raw', phase_mask_mode='learned', mask_tile_hw=[3, 5],
+            c = dict(SETTINGS, spatial_mode='phase', training_input='raw', phase_mask_mode='learned', mask_tile_hw=[3, 5],
                      phase_grid_xy=[3, 2], device='cpu', expected_hw=[57, 88], center_crop_hw=[51, 73],
                      epochs=1, freeze_da=True, lr_mask=.02, output=tmp+'/output',
                      prepared_dir=tmp+'/does_not_exist', da_weights=tmp+'/da.pth')
