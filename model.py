@@ -21,10 +21,25 @@ from torch.nn import functional as F
 from data import model_input
 from settings import tiled
 from sampling import LEARNED_RULE, LearnedMask, fixed_coords, restore
-from yolo_depth import build_yolo, official_state, predict_yolo
 
 SPECS = {'vits': (64, [48, 96, 192, 384]), 'vitb': (128, [96, 192, 384, 768]),
          'vitl': (256, [256, 512, 1024, 1024])}
+
+
+def _yolo_adapter():
+    """Only the YOLO backend needs the local adapter and its optional dependencies."""
+    try:
+        import yolo_depth
+    except ModuleNotFoundError as exc:
+        if exc.name != 'yolo_depth':
+            raise
+        path = Path(__file__).resolve().with_name('yolo_depth.py')
+        raise ModuleNotFoundError(
+            f"depth_backend='yolo' 无法导入本地模块 yolo_depth.py，请检查 {path}。"
+            "使用 DA 时请设置 depth_backend='da'，并确认推理检查点属于 DA。",
+            name='yolo_depth',
+        ) from exc
+    return yolo_depth
 
 
 def _parameter_counts(module, names):
@@ -99,7 +114,7 @@ def load_training_weights(net, c):
             raise FileNotFoundError(f'{key}: {path}')
         ignored = []
         if key != 'checkpoint' and backend == 'yolo':
-            state, ignored = official_state(path, c['yolo_size'])
+            state, ignored = _yolo_adapter().official_state(path, c['yolo_size'])
         else:
             state = torch.load(path, map_location='cpu', weights_only=True)
         if not isinstance(state, dict):
@@ -193,7 +208,7 @@ class DepthModel(nn.Module):
                 self.calibration = InverseDepthCalibration()
             configure_attention(self.da, c['attention_backend'])
         elif self.backend == 'yolo':
-            self.yolo = build_yolo(c['yolo_size'])
+            self.yolo = _yolo_adapter().build_yolo(c['yolo_size'])
         else:
             raise ValueError("depth_backend must be 'da' or 'yolo'")
         self.checkpoint_activations = c.get(f'checkpoint_{self.backend}_activations', False)
@@ -255,7 +270,8 @@ class DepthModel(nn.Module):
             xy = (2 * coords.float() / scale - 1).masked_fill(coords < 0, 0)
             xy = xy.permute(0, 3, 1, 2)
         if self.backend == 'yolo':
-            return predict_yolo(self.yolo, parts, self.coord_embed(xy) if xy is not None else None)
+            return _yolo_adapter().predict_yolo(
+                self.yolo, parts, self.coord_embed(xy) if xy is not None else None)
         pad = (0, -w % 14, 0, -h % 14)
         x = model_input(F.pad(parts, pad))
         tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)

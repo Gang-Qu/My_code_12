@@ -1,7 +1,9 @@
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +12,22 @@ from model import DepthModel
 from reconstruct_real import load_checkpoint, sampling_rule
 from settings import SETTINGS
 from train import optimizer_for
+
+
+class OptionalBackendTest(unittest.TestCase):
+    def test_da_import_and_tile_prediction_without_yolo(self):
+        spec = importlib.util.spec_from_file_location('isolated_model', Path(__file__).with_name('model.py'))
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {'yolo_depth': None, 'ultralytics': None}), patch.object(sys, 'path', sys.path.copy()):
+            spec.loader.exec_module(module)
+            c = dict(SETTINGS, depth_backend='da', device='cpu')
+            net = module.DepthModel(c, load_pretrained=False).eval()
+            with torch.no_grad():
+                z = net.forward_tiles(torch.ones(1, 42, 56), [(0, 0)], (42, 56))
+            self.assertEqual(tuple(z.shape), (1, 42, 56))
+            self.assertTrue(torch.isfinite(z).all())
+            with self.assertRaisesRegex(ModuleNotFoundError, "depth_backend='yolo'.*yolo_depth.py"):
+                module.DepthModel(dict(c, depth_backend='yolo'), load_pretrained=False)
 
 
 @unittest.skipUnless(importlib.util.find_spec('ultralytics'), 'optional YOLO dependency')
