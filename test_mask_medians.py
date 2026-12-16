@@ -93,7 +93,7 @@ class MaskMediansTest(unittest.TestCase):
             Image.fromarray(raw_gray).save(gray_path)
             grid, hw = (9, 13), (7, 11)
             region = np.s_[1:8, 1:12]
-            c = dict(SETTINGS, expected_hw=grid, center_crop_hw=hw, depth_scale=.001,
+            c = dict(SETTINGS, expected_hw=grid, center_crop_hw=hw, depth_scale=.001, depth_min=.5, depth_max=5.,
                      resize_before_inference_crop=True)
             gt_view = resize_gt(gt,grid)[region].astype(np.float32)*.001
             measured = np.flip(gt_view,axis=1).copy()+.3

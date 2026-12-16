@@ -64,16 +64,24 @@ def run_real(net, c, folder, device):
     extensions = configured_extensions(c, 'real_image_extensions')
     for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
         start = perf_counter()
-        y, valid = measurement(image, c)
+        y, valid = measurement(image, c, real=True)
         source_hw = y.shape
         if c.get('resize_before_inference_crop', False):
             y, valid = resize_measurement(y, valid, c['expected_hw'])
         region, meta = center_region(source_hw, y.shape, c)
         y = y[region]
+        valid = valid[region]
+        meta['usable_fraction'] = float(valid.mean())
+        meta['real_camera_profile'] = str(c.get('real_camera_profile') or '')
+        meta['real_origin_xy'] = c.get('real_origin_xy')
+        if not valid.any():
+            raise ValueError(f'{image}: no usable data in center crop')
+        print(f"[real] {image.name} linear min/mean/max={y.min():.5g}/{y.mean():.5g}/{y.max():.5g}, "
+              f"usable={valid.mean():.2%}", flush=True)
         ready = perf_counter()
         z = reconstruct(net, y, c, device)
         inferred = perf_counter()
-        save_result(folder, f'{i:04d}_{image.stem}', y, z, geometry(y, c, meta), c)
+        save_result(folder, f'{i:04d}_{image.stem}', y, z, geometry(y, c, meta), c, measurement_valid=valid)
         if c.get('profile_reconstruction'):
             print(f'{image.name} {y.shape}: read/crop={ready-start:.3f}s '
                   f'reconstruct={inferred-ready:.3f}s export={perf_counter()-inferred:.3f}s', flush=True)
@@ -88,7 +96,7 @@ def load_checkpoint(path, device, *, strict=True, report_path=None):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(ck['config'].get('seed', 41))
         net = DepthModel(ck['config'], load_pretrained=False)
-    report = load_matching_tensors(net, ck['model'], strict=strict)
+    report = load_matching_tensors(net, ck['model'], strict=strict, source=str(path))
     if not report['loaded']:
         raise ValueError(f'{path}: 没有匹配当前模型的权重张量')
     report.update(source=str(Path(path).resolve()), strict_inference_weights=strict)
@@ -106,6 +114,10 @@ def inference_model(settings, report_path):
     strict = settings['strict_inference_weights']
     if path:
         net, config = load_checkpoint(path, settings['device'], strict=strict, report_path=report_path)
+        # Sensor calibration belongs to the current acquisition, independent of model weights.
+        for key in ('real_camera_profile', 'real_origin_xy', 'real_black_dn', 'real_dn_per_unit',
+                    'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile'):
+            config[key] = settings.get(key, SETTINGS[key])
         return net, config, Path(path).stem
     config = dict(settings, checkpoint=None, strict_weight_load=strict)
     net = DepthModel(config).to(config['device']).eval()

@@ -6,7 +6,7 @@ SETTINGS = dict(
     val_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     real_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     depth_extensions=['.tif', '.tiff'],  # paired train/validation depth labels
-    expected_hw=[1536, 2500],  # H,W; None keeps native resolution
+    expected_hw=None,  # Native registered pairs preserve PSF scale. Set [H, W] to resize.
     center_crop_hw=[1036, 2072],  # H,W after resize; None keeps the full grid
     resize_before_inference_crop=False,  # test/real: center crop native input by default
     phase_grid_xy=[4, 2],  # horizontal, vertical; produces 4*2 subimages
@@ -17,9 +17,14 @@ SETTINGS = dict(
     save_sampling_preview=True,  # first raw test frame of each epoch
 
     black_level=0., white_level=None, gain=1., input_encoding='linear',
+    sim_camera_profile='',  # 默认训练/验证读线性 float TIFF。仅使用 camera_uint16 时填写标定 JSON
+    real_camera_profile='',  # 填 My_code_11/run_detector_calibration.py 输出的 camera_profile.json
+    real_origin_xy=None,  # 全传感器原图留空。已裁小的原始 TIFF 填一基 (x,y)
+    real_black_dn=None, real_dn_per_unit=None, real_white_dn=65504.,  # 无 JSON 时可手动成对给出
+    repair_hot_pixels=True,  # 候选热像素用邻域有效中位数替换
     min_train_depth_percent=80.,  # train and test: minimum percent of crop pixels with in-range GT (inclusive)
     dataset_audit=False,  # True generates the full pre-training depth-range report
-    depth_scale=1., depth_min=.5, depth_max=5.,
+    depth_scale=1., depth_min=.6, depth_max=9.,
     depth_backend='da',  # 'da' or 'yolo'; old checkpoints default to DA
     yolo_size='n',  # 'n' or 's'; only the selected local weight file is opened
     yolo_n_weights='weights/yolo26n-depth.pt', yolo_s_weights='weights/yolo26s-depth.pt',

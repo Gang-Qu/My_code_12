@@ -8,19 +8,37 @@ from settings import SETTINGS
 
 TIFF_EXT = {'.tif', '.tiff'}
 EXT = TIFF_EXT | {'.png', '.jpg', '.jpeg', '.bmp'}
-def read_array(path):
+def read_array(path, *, check_camera_units=False):
     path=Path(path)
     if path.suffix.lower() in ('.tif','.tiff'):
         with tifffile.TiffFile(path) as f:
             if len(f.pages)!=1:raise ValueError(f'Expected one image, not multipage TIFF: {path}')
+            meta = ((f.shaped_metadata or [{}])[0] or {}) if check_camera_units else {}
+            if meta.get('units') == 'DN':
+                raise ValueError(f'{path}: tagged detector DN data. Set sim_camera_profile for a simulated '
+                                 'camera_uint16 folder or real_camera_profile for real inference.')
             return f.pages[0].asarray()
     with Image.open(path) as im:
         if im.mode == "P":
             im = im.convert("RGB")
         return np.asarray(im)
 
-def measurement(path,c):
-    return convert_measurement(read_array(path), c, path)
+def measurement(path, c, *, real=False):
+    profile = c.get('real_camera_profile' if real else 'sim_camera_profile')
+    manual = real and (c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)
+    if manual and profile:
+        raise ValueError('Set real_camera_profile or manual real_black_dn and real_dn_per_unit, not both')
+    if profile or manual:
+        from camera_input import decode_dn
+        if c['input_encoding'] != 'linear' or c['black_level'] != 0 or c['white_level'] is not None or c['gain'] != 1:
+            raise ValueError('Calibrated DN requires linear inputs, black_level=0, white_level=None and gain=1')
+        return decode_dn(path, c, real=real)
+    a = read_array(path, check_camera_units=True)
+    if real and (a.dtype == np.uint16 or (a.dtype.kind == 'f' and np.nanmax(a) > 10)):
+        import warnings
+        warnings.warn(f'{path}: no real_camera_profile, using legacy intensity scaling. '
+                      'Set the camera profile for raw DN.', stacklevel=2)
+    return convert_measurement(a, c, path)
 
 def convert_measurement(a, c, path):
     dtype=a.dtype
@@ -146,7 +164,13 @@ def read_pair(image, depth, c, training=False, audit=None):
     if audit is not None:
         from depth_audit import depth_counts
         audit.update(source=str(depth), original=depth_counts(z, c['depth_min'], c['depth_max']))
-    target = c['expected_hw'] if training or c.get('resize_before_inference_crop', False) else source_hw
+    target = c['expected_hw']
+    if target is None and z.shape != source_hw:
+        raise ValueError(f'expected_hw=None requires registered inputs. Measurement {image} has '
+                         f'shape {source_hw}, depth {depth} has shape {z.shape}. '
+                         'Use the matching depth_gt image from the same simulation.')
+    if target is not None and not training and not c.get('resize_before_inference_crop', False):
+        target = source_hw
     y, valid, z = resize_pair(y, valid, z, target)
     in_range = np.isfinite(z) & (z >= c['depth_min']) & (z <= c['depth_max']) & (z > 0)
     valid = valid & in_range

@@ -92,7 +92,7 @@ def read_test_panels(path):
         return gt, pred
 
 
-def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True):
+def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True,measurement_valid=None):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     if save_arrays:
         tifffile.imwrite(folder/(name+'_depth_m.tiff'),z.astype(np.float32, copy=False),photometric='minisblack')
@@ -100,6 +100,8 @@ def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True):
                         phase_mask_seed=c.get('phase_mask_seed'))
         arrays = dict(measurement=y, depth_m=z, geometry_json=np.asarray(json.dumps(metadata)))
         if gt is not None:arrays['gt_m']=gt
+        if measurement_valid is not None:
+            arrays['measurement_valid'] = measurement_valid
         save_npz = np.savez if c.get('fast_reconstruction_export', False) else np.savez_compressed
         save_npz(folder/(name+'.npz'), **arrays)
     preview(folder/(name+'.png'),y,z,c,gt,full_resolution=True)

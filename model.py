@@ -26,7 +26,18 @@ SPECS = {'vits': (64, [48, 96, 192, 384]), 'vitb': (128, [96, 192, 384, 768]),
          'vitl': (256, [256, 512, 1024, 1024])}
 
 
-def load_matching_tensors(module, state, strict, skip_prefixes=()):
+def _parameter_counts(module, names):
+    """Count model parameters once, even if loaded through an alias or several files."""
+    selected = {id(p) for key, p in module.named_parameters(remove_duplicate=False) if key in names}
+    total = loaded = 0
+    for p in module.parameters():
+        total += p.numel()
+        if id(p) in selected:
+            loaded += p.numel()
+    return dict(loaded_numel=loaded, total_numel=total, skipped_numel=total-loaded)
+
+
+def load_matching_tensors(module, state, strict, skip_prefixes=(), *, source=None):
     """Compare against this module's namespace before copying any tensors."""
     if not isinstance(state, dict):
         raise ValueError('Expected a state_dict mapping parameter names to tensors')
@@ -42,10 +53,21 @@ def load_matching_tensors(module, state, strict, skip_prefixes=()):
             mismatches[name] = dict(source=list(value.shape), target=list(target[name].shape))
         else:
             matched[name] = value
+    if strict and skip_prefixes and any(name.startswith(skip_prefixes) for name in incompatible):
+        raise ValueError('Strict loading cannot skip matching keys by prefix')
     module.load_state_dict(state if strict else matched, strict=strict)
-    return dict(loaded=sorted(matched), missing=sorted(target.keys() - state.keys()),
-                unexpected=sorted(state.keys() - target.keys()), shape_mismatch=mismatches,
-                incompatible=sorted(incompatible))
+    report = dict(loaded=sorted(matched), missing=sorted(target.keys() - state.keys()),
+                  unexpected=sorted(state.keys() - target.keys()), shape_mismatch=mismatches,
+                  incompatible=sorted(incompatible), **_parameter_counts(module, matched))
+    skipped = len(report['unexpected']) + len(mismatches) + len(incompatible)
+    line = (f"[weights] {source or type(module).__name__} "
+            f"加载参数 {report['loaded_numel']:,}/{report['total_numel']:,} (numel)")
+    if skipped or report['missing'] or report['skipped_numel']:
+        line += (f"，未加载参数 {report['skipped_numel']:,}，缺失键 {len(report['missing'])}，"
+                 f"跳过源键 {skipped}（多余 {len(report['unexpected'])}，形状不符 {len(mismatches)}，"
+                 f"配置不兼容或非张量 {len(incompatible)}）")
+    print(line, flush=True)
+    return report
 
 
 def load_training_weights(net, c):
@@ -68,6 +90,7 @@ def load_training_weights(net, c):
     if not sources:
         raise ValueError(f'Set {weights_key} or checkpoint in settings.py')
     details = {}
+    loaded_keys = set()
     owners = dict.fromkeys(predictor.state_dict(), 'initialization')
     prefix = backend + '.'
     for key, path in sources.items():
@@ -104,13 +127,16 @@ def load_training_weights(net, c):
                 skip_prefixes += ('mask.',)
             if strict and differences:
                 raise ValueError(f"checkpoint differs from settings.py: {', '.join(differences)}")
-            detail = load_matching_tensors(net, state['model'], strict, skip_prefixes)
+            detail = load_matching_tensors(net, state['model'], strict, skip_prefixes, source=key)
+            loaded_keys.update(detail['loaded'])
             detail['config_differences'] = differences
             names = (name[len(prefix):] for name in detail['loaded'] if name.startswith(prefix))
         else:
-            detail = load_matching_tensors(predictor, state.get('state_dict', state), strict)
+            detail = load_matching_tensors(predictor, state.get('state_dict', state), strict, source=key)
+            loaded_keys.update(prefix + name for name in detail['loaded'])
             if ignored:
                 detail['unused_release_tensors'] = ignored
+                print(f"[weights] {key} 跳过发行版中未使用的细化块键 {len(ignored)}", flush=True)
             names = detail['loaded']
         owners.update(dict.fromkeys(names, key))
         details[key] = detail
@@ -120,7 +146,10 @@ def load_training_weights(net, c):
     used = set(owners.values())
     if used == {'initialization'} and 'depth_backend' in details.get('checkpoint', {}).get('config_differences', ()):
         raise ValueError(f'checkpoint belongs to another depth_backend; set {weights_key} for {backend}')
-    return {priority_key: priority, 'strict_weight_load': strict, 'sources': sources, 'details': details,
+    counts = _parameter_counts(net, loaded_keys)
+    print(f"[weights] 全模型去重后加载参数 {counts['loaded_numel']:,}/{counts['total_numel']:,} (numel)，"
+          f"保留初始参数 {counts['skipped_numel']:,}", flush=True)
+    return {priority_key: priority, 'strict_weight_load': strict, 'sources': sources, 'details': details, **counts,
             f'{backend}_tensor_sources': owners, f'final_{backend}_source': next(iter(used)) if len(used) == 1 else 'mixed'}
 
 

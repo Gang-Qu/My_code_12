@@ -9,6 +9,7 @@ import tifffile
 from data import image_files, read_array
 from metrics import RELATIVE_ERROR_LIMIT
 from outputs import read_test_panels
+from settings import SETTINGS
 
 
 # 在这里填写路径和参数，然后直接运行本文件。相对路径以运行时工作目录为准。
@@ -16,7 +17,7 @@ CONFIG = dict(
     mask_dir="data/scene01/masks",
     test_png="output/run/test/epoch001/0000_scene01.png",  # 指定一帧测试拼图
     output="output/mask_eval",
-    depth_min=0.5, depth_max=5.0,  # 真值有效范围，米，含端点
+    depth_min=SETTINGS["depth_min"], depth_max=SETTINGS["depth_max"],  # 与生成测试图的范围保持一致
     preview_error_max_m=0.10,  # 8 位误差 PNG 的白色上限，单位米
 )
 

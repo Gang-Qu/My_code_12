@@ -18,9 +18,47 @@ from train import train, training_records
 
 
 class DepthFilterTests(unittest.TestCase):
+    def test_native_pairs_preserve_psf_and_default_distance_limits(self):
+        with TemporaryDirectory() as tmp:
+            c = dict(SETTINGS, center_crop_hw=[5, 7])
+            self.assertIsNone(c['expected_hw'])
+            self.assertEqual((c['depth_min'], c['depth_max'], c['metric_max_depth']), (.6, 9., 20.))
+            y = np.zeros((9, 13), np.float32)
+            y[4, 5:8] = [.2, 1.4, .15]
+            z = np.full(y.shape, 6., np.float32)
+            z[3, 3:7] = [.59, .6, 9., 9.01]
+            image, label = Path(tmp)/'y.tiff', Path(tmp)/'z.tiff'
+            tifffile.imwrite(image, y)
+            tifffile.imwrite(label, z)
+            for training in (True, False):
+                with self.subTest(training=training):
+                    frame, gt, valid, info = read_pair(image, label, c, training=training)
+                    self.assertEqual(info['resized_hw'], [9, 13])
+                    self.assertEqual(info['crop_origin_yx'], [2, 3])
+                    np.testing.assert_array_equal(frame, y[2:7, 3:10])
+                    np.testing.assert_array_equal(valid[1, :4], [False, True, True, False])
+                    np.testing.assert_array_equal(gt[valid], z[2:7, 3:10][valid])
+                    self.assertEqual(info['supervised_pixels'], 33)
+                    self.assertTrue(keep_training_frame(info, train_depth_threshold(c)))
+
+    def test_native_pairs_reject_misaligned_gt_and_allow_explicit_resize(self):
+        with TemporaryDirectory() as tmp:
+            c = dict(SETTINGS, center_crop_hw=None)
+            image, label = Path(tmp)/'y.tiff', Path(tmp)/'z.tiff'
+            tifffile.imwrite(image, np.ones((10, 12), np.float32))
+            tifffile.imwrite(label, np.full((5, 6), 6., np.float32))
+            for training in (True, False):
+                with self.subTest(training=training):
+                    with self.assertRaisesRegex(ValueError, r'expected_hw=None.*y.tiff.*z.tiff.*depth_gt'):
+                        read_pair(image, label, c, training=training)
+                    explicit = dict(c, expected_hw=[8, 10])
+                    y, gt, _, _ = read_pair(image, label, explicit, training=training)
+                    self.assertEqual(y.shape, (8, 10) if training else (10, 12))
+                    self.assertEqual(gt.shape, y.shape)
+
     def fixture(self, root):
         c = dict(SETTINGS, dataset_audit=True, min_train_depth_percent=0, prepared_dir=str(root/'prep'), output=str(root/'out'),
-                 da_weights=str(root/'da.pt'), expected_hw=None, center_crop_hw=None,
+                 da_weights=str(root/'da.pt'), expected_hw=None, center_crop_hw=None, depth_min=.5, depth_max=5.,
                  device='cpu', epochs=1, freeze_da=True, use_refiner=True,
                  save_sampling_preview=False)
         for split, level in [('train', 64), ('val', 96)]:
@@ -104,7 +142,7 @@ class DepthFilterTests(unittest.TestCase):
     def test_depth_coverage_is_independent_of_measurement_validity(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            c = dict(SETTINGS, expected_hw=None, center_crop_hw=None)
+            c = dict(SETTINGS, expected_hw=None, center_crop_hw=None, depth_min=.5, depth_max=5.)
             tifffile.imwrite(root/'image.tif', np.array([[np.nan, 1, 1, 1, 1]], np.float32))
             tifffile.imwrite(root/'depth.tif', np.array([[.5, 5., 1., 1., 0.]], np.float32))
             _, _, valid, meta = read_pair(root/'image.tif', root/'depth.tif', c, training=True)

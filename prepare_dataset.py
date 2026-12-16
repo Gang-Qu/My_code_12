@@ -22,7 +22,11 @@ def signature(c):
     if type(c['phase_mask_seed']) is not int or c['phase_mask_seed'] < 0:
         raise ValueError('phase_mask_seed must be a nonnegative integer')
     # Optional NPZ always stores the fixed, lossless base partition.
-    return {**{key: c[key] for key in PREP_KEYS}, 'phase_mask_mode': 'fixed'}
+    result = {**{key: c[key] for key in PREP_KEYS}, 'phase_mask_mode': 'fixed'}
+    if c.get('sim_camera_profile'):
+        result['sim_camera_sha256'] = digest(Path(c['sim_camera_profile']).expanduser())
+        result['repair_hot_pixels'] = c.get('repair_hot_pixels', True)
+    return result
 
 
 def digest(path):

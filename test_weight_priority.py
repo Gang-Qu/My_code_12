@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import tempfile
 import unittest
@@ -7,7 +9,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from model import load_training_weights
+from model import load_matching_tensors, load_training_weights
 from settings import SETTINGS
 from reconstruct_real import load_checkpoint, sampling_rule
 
@@ -33,6 +35,30 @@ class WeightPriorityTest(unittest.TestCase):
                 self.assertEqual(self.net.da.weight.item(), expected)
                 self.assertEqual(self.net.refiner.weight.item(), 3.)
                 self.assertEqual(report['final_da_source'], source)
+                self.assertEqual((report['loaded_numel'], report['total_numel'], report['skipped_numel']), (2, 2, 0))
+                self.assertEqual(report['details']['da_weights']['loaded_numel'], 1)
+                self.assertEqual(report['details']['checkpoint']['loaded_numel'], 2)
+
+    def test_reports_count_frozen_tied_parameters_once_and_exclude_buffers(self):
+        layer = nn.Linear(3, 2)
+        layer.weight.requires_grad_(False)
+        layer.alias = layer.weight
+        layer.register_buffer('running', torch.zeros(12))
+        output = StringIO()
+        with redirect_stdout(output):
+            report = load_matching_tensors(layer, layer.state_dict(), strict=True)
+        self.assertEqual((report['loaded_numel'], report['total_numel'], report['skipped_numel']), (8, 8, 0))
+        self.assertIn('8/8 (numel)', output.getvalue())
+        state = dict(alias=torch.ones(2, 3), running=torch.ones(12), bias=torch.ones(5), unused=torch.ones(8))
+        with redirect_stdout(output):
+            report = load_matching_tensors(layer, state, strict=False, source='source-A')
+        self.assertEqual((report['loaded_numel'], report['total_numel'], report['skipped_numel']), (6, 8, 2))
+        torch.testing.assert_close(layer.weight, state['alias'])
+        torch.testing.assert_close(layer.running, state['running'])
+        self.assertIn('source-A', output.getvalue())
+        self.assertIn('6/8 (numel)', output.getvalue())
+        self.assertIn('形状不符 1', output.getvalue())
+        self.assertIn('多余 1', output.getvalue())
 
     def test_checkpoint_alone(self):
         report = load_training_weights(self.net, dict(self.c, da_weights=None))
@@ -63,6 +89,7 @@ class WeightPriorityTest(unittest.TestCase):
                 self.assertIn('bias', report['details']['da_weights']['shape_mismatch'])
                 self.assertIn('obsolete', report['details']['da_weights']['unexpected'])
                 self.assertIn('extra.weight', report['details']['checkpoint']['missing'])
+                self.assertEqual((report['loaded_numel'], report['total_numel'], report['skipped_numel']), (2, 5, 3))
         with self.assertRaises(RuntimeError):
             load_training_weights(self.net, dict(self.c, strict_weight_load=True))
 
@@ -98,6 +125,8 @@ class WeightPriorityTest(unittest.TestCase):
             self.assertEqual(net.da.weight.item(), 8.)
             torch.testing.assert_close(net.refiner.weight, initial)
             self.assertIn('refiner.weight', net.weight_load['shape_mismatch'])
+            self.assertEqual(net.weight_load['loaded_numel'], 1)
+            self.assertEqual(net.weight_load['total_numel'], 2)
 
     def test_file_not_found_identifies_setting(self):
         with self.assertRaisesRegex(FileNotFoundError, 'da_weights'):
