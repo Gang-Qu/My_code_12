@@ -40,6 +40,44 @@ inference_batch_size=1, inference_geometry='auto',
 
 相机校正和实拍原点使用当前采集设置。训练中每轮评估使用本次训练几何。独立推理日志中的 `[geometry]` 可核对实际生效的设置。直接调用 Python 时，原生窗口训练用 `net.forward_tiles`，整图推理用 `reconstruct(net, y, c, device, meta=meta)`，其中 `meta` 来自 `read_pair` 或 [实拍入口](reconstruct_real.py)。原先的 `net.forward_frame` 是 phase 分组接口。
 
+## 整图预览、训练集复测和学习率
+
+在 `settings.py` 修改以下选项。训练仍用原生分块反传，预览和复测额外运行整幅滑窗推理。预览使用更新后的权重，结束后恢复训练模式。
+
+| 设置 | 作用 |
+|---|---|
+| `center_crop_hw=None` | 处理输入文件的完整视场。手动指定中心区域时，整图指该区域 |
+| `train_save_every=200` | 每轮第 1 步以及第 200、400… 步，在 `train/epochNNN/` 保存当前帧的测量、预测深度、真值三联 PNG。设为 0 关闭。只导出图像和预览记录 |
+| `train_eval_every=5` | 第 5、10、15… 轮结束时，固定本轮最终权重，重新推理合格训练帧。按轮保存 `metrics.json`、`depth_bins.csv`、`depth_bins.png`。设为 0 关闭 |
+| `train_eval_max_frames=None` | 默认评估全部合格训练帧。设为 20 等正数可用种子固定抽取一组图跟踪趋势。JSON 标记 `fixed_subset` 及合格总数。600 张 3672×5496 全图每次完整复测需要 38,400 个窗口前向，进度显示剩余时间估算 |
+| `test_save_npz=True` | 改为 `False` 后，测试导出保留三联 PNG、米制 float32 TIFF 和统计。需要通过 `evaluate_masks.py` 使用同名 NPZ 进行定量评估时保持开启。实拍导出独立，已存在的 NPZ 不会自动删除 |
+| `test_export_every=1` | 控制测试图像导出频率。每轮仍计算全部保留测试帧的指标与曲线，末轮必导出图像 |
+
+**已有检查点可直接补算。** 设置 `inference_checkpoint` 为训练保存的 PT，`standalone_eval_split='train'`，确认 `train_y`、`train_depth` 后运行 `evaluate.py`。程序读取原始训练图像，按训练预处理和筛选规则评估全部合格帧，无需重训，不受训练时抽样上限影响。结果在 `output/evaluation_train/`。设为 `'test'` 评估 `val_y`、`val_depth`，结果在 `output/evaluation/`。比较同一权重时保持传感器坐标、输入校正、裁剪、推理精度和覆盖率阈值一致。复用独立评估目录时，历史图像文件可能保留。
+
+**真值颜色。** 旧预览将填零的无效 GT 和最近有效深度画成相同深蓝色。新预览中灰色表示不参与监督，蓝色仍表示有效近距离。当前 My_code_11 的 global basis 仿真用边界深度查询范围外正深度的 PSF，保存的米制 GT 仍可越界。训练按整帧覆盖率筛选，局部窗口只要求有监督点。无效位置不直接进入损失和指标，其光强经 PSF 扩散仍可能影响相邻有效像素。原图模式可查 `train/epochNNN/previews.jsonl` 的 `pixel_counts` 和 `window_supervised_fractions`。前者分别列出低于下限、高于上限、非有限或非正、深度合格但测量无效、最终参与监督的像素数。后者是此次反传各窗口有效比例。缓存缺少原始标签时无法还原排除原因。
+
+**如何区分整图偏差和局部细节丢失。** 对照同轮训练与测试的 `metrics.json`。两者均按实际有效像素汇总，重叠区域每个像素仅计一次。优化时的 `tile_training.jsonl` 按更新次数平均，含配对一致性项，`window_supervised_fraction` 按抽中次数计算。终端迭代显示当前 loss，轮末的 mean_loss 是各更新 loss 的平均值。
+
+| 诊断量 | 如何理解 |
+|---|---|
+| `bias_m` | 全部有效像素的平均预测减真值。正值表示平均偏远，负值表示平均偏近。不同场景可能互相抵消，应同时看 `per_image` |
+| `detail.jump_fraction` | 在横、纵相邻且两端有效的像素对中，真值深度差绝对值至少 0.1 m 的比例。该定义用于诊断，未修改训练损失 |
+| `detail.jump_gradient_mae_m` | 仅在上述突变像素对上计算预测梯度和真值梯度之差的绝对值均值。与 `other_gradient_mae_m` 对照 |
+| `detail.jump_abs_gradient_ratio` | 在真值突变位置计算预测绝对梯度之和除以真值绝对梯度之和。偏低提示边界衰减或错位，接近 1 也需检查梯度误差。无突变时为 null |
+
+建议先固定一小组训练场景做过拟合对照。用相同的权重、视场与种子，先单独把 `train_batches_per_frame` 从 1 调到 2，再单独测试 `use_refiner=True`，比较相同优化步数下的 MAE、3% 命中率和边界误差。默认 588×812 输入在 ViT-S 中形成 42×58 的 token 网格。DPT 解码后，细化分支可额外用原像素尺度测量和粗深度预测残差。真值大幅上采样、光学模糊或配准偏差都会影响可恢复细节。若整体偏差仍大，先核对单位、同名图配准、相机校正及权重来源。续训旧模型时注意 `da_weight_priority=True` 会让同时配置的官方 DA 权重覆盖检查点中的 DA 参数。
+
+**Plateau 调度。** 默认 `lr_scheduler='none'` 沿用固定学习率。需要时改为 `'plateau'`，用 `val_y/val_depth` 的完整验证统计调节下一轮学习率。此时该集合参与了模型调参，最终测试请另留独立场景。
+
+```python
+lr_scheduler='plateau', plateau_metric='mae_m',
+plateau_factor=.5, plateau_patience=5,
+plateau_threshold=.001, plateau_min_ratio=.05,
+```
+
+`mae_m` 和 `loss` 越小越好，`delta1` 和 `accuracy_3pct` 越大越好。默认相对改善门槛为 0.1%，建立最佳值后连续第 6 次有效验证未达改善要求时，各组学习率减半，下限为各组初始值的 5%。空验证集不推进计数。每轮的监控值、调整前后学习率和跳过原因见 `learning_rates.jsonl`。用 `checkpoint` 启动新一轮微调时，优化器和调度计数重新开始。若训练误差仍高且缓慢下降，过早降学习率可能加重欠拟合。
+
 ## 连接 My_code_11 的仿真与实拍
 
 在 [My_code_11 标定入口](https://github.com/Gang-Qu/My_code_11/blob/main/run_detector_calibration.py) 读入同曝光、同增益、同分辨率的 uint16 暗场和白纸图，生成 `camera_profile.json`。在 [settings.py](settings.py) 编辑路径，直接运行各脚本，无需命令行参数。
@@ -424,13 +462,15 @@ output='output/mask_medians',
 
 连续窗口路径已经在 CPU 上以随机初始化的 ViT-S 和合成数据测试。对 3672×5496 测量执行了 64 窗融合，输出为同尺寸有限 float32。用默认两张 588×812 窗口完成一次全参数更新，编码器、坐标投影、深度头均有有限非零梯度。另用小图完成训练、整幅验证、实拍入口与权重回放对照。运行 `python -m unittest discover` 可重复单元与小图集成测试。真实深度精度、边界一致性改善和目标 GPU 峰值显存需用独立场景实测。
 
-连续窗口训练预览保存当前批的第一块，文件名带零基传感器起点。phase 训练预览保存回填后的整图。测试和实拍导出 PNG、米制 TIFF 及 NPZ。每轮测试目录有 `metrics.json` 和 `depth_bins.png`。按真值每 0.1 m 分箱，报告每箱有效像素比例和箱内 `abs(pred−gt)/gt ≤ 0.03` 的比例，总体指标按有效像素汇总。实验对照可固定数据、权重和种子，分别训练上表四种配置。
+连续窗口训练预览采用整图滑窗融合，phase 训练预览采用整图回填。测试与训练复测的折线图均按真值每 0.1 m 分箱，分别绘制 MAE、δ₁、相对误差不超过 3% 的准确率和有效像素占比。空箱的准确率及误差曲线断开。
 
 每轮测试的 `test/epochNNN/depth_bins.csv` 与独立测试的 `output/evaluation/depth_bins.csv` 各深度箱一行，和同目录 `metrics.json` 的 `depth_bins`、`depth_bins.png` 共用整套测试图的汇总结果。默认 0.6–9.0 m 共 84 箱，左闭右开，最后一箱含上界。
 
 | 字段 | 计算方式 |
 |---|---|
 | `valid_pixels`、`pixel_fraction` | 箱内有效真值像素数，以及该数除以全测试集有效像素总数 |
+| `mae_m`、`rmse_m`、`abs_rel` | 箱内绝对误差均值、均方根误差（米）和绝对相对误差均值 |
+| `delta1`、`delta2`、`delta3` | 预测为正且 `max(pred/gt, gt/pred) < 1.25**k` 的像素比例，k 分别取 1、2、3 |
 | `within_3pct_pixels`、`accuracy_3pct` | 箱内满足 `abs(pred−gt)/gt ≤ 0.03` 的像素数，以及该数除以箱内有效像素数 |
 
 CSV 和 JSON 中比例取 0–1，折线图显示百分数。空箱的命中数为 0，准确率在 CSV 留空、JSON 为 null。例如 1 m 处允许误差为 3 cm，2 m 处为 6 cm。

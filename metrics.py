@@ -5,6 +5,8 @@ import torch
 DEPTH_BIN_WIDTH_M = Decimal('0.1')
 RELATIVE_ERROR_LIMIT = .03
 DELTA_BASE = 1.25
+STATS_STRIP_PIXELS = 512 * 1024
+JUMP_M = .1
 
 
 def depth_bin_edges(minimum, maximum):
@@ -102,6 +104,29 @@ def make_amp(c, device):
     return enabled, dtype, scaler
 
 
+def _edge_sums(residual, truth, valid, rows):
+    # The next row, if present, belongs only to the last vertical pair.
+    sums = np.zeros(6)
+    for axis, view in ((-1, slice(0, rows)), (-2, slice(None))):
+        m = valid[:, view, :]
+        ok = (m[:, :, 1:] & m[:, :, :-1]) if axis == -1 else (m[:, 1:, :] & m[:, :-1, :])
+        dr = np.diff(residual[:, view, :], axis=axis)
+        dz = np.diff(truth[:, view, :], axis=axis)
+        jumps = ok & (np.abs(dz) >= JUMP_M)
+        sums += (np.count_nonzero(ok), np.abs(dr).sum(where=ok), np.count_nonzero(jumps),
+                 np.abs(dr[jumps]).sum(), np.abs(dz[jumps]).sum(), np.abs(dr[jumps]+dz[jumps]).sum())
+    return sums
+
+
+def _detail(sums):
+    n, err, jumps, jump_err, gt_amp, pred_amp = sums
+    return dict(jump_threshold_m=JUMP_M, jump_pairs=int(jumps),
+                jump_fraction=float(jumps/n) if n else None,
+                jump_gradient_mae_m=float(jump_err/jumps) if jumps else None,
+                jump_abs_gradient_ratio=float(pred_amp/gt_amp) if gt_amp else None,
+                other_gradient_mae_m=float((err-jump_err)/(n-jumps)) if n > jumps else None)
+
+
 class EpochStats:
     """Pool pixels/edges, never average per-batch percentages or per-image MAEs."""
     def __init__(self, c):
@@ -109,30 +134,40 @@ class EpochStats:
         self.total = np.zeros(8)
         self.edges = depth_bin_edges(c['depth_min'], c['depth_max'])
         self.bins = np.zeros((len(self.edges) - 1, 8))
-        self.edge_sum = 0.
-        self.edge_pairs = 0
+        self.edge_sums = np.zeros(6)
+        self.signed_error = 0.
 
     def update(self, pred, gt, valid):
         if pred.shape != gt.shape or gt.shape != valid.shape or pred.ndim != 3:
             raise ValueError('EpochStats requires matching [B,H,W] arrays')
-        ss, bins = _depth_statistics(pred, gt, valid, self.edges)
+        batch, height, width = gt.shape
+        step = max(1, STATS_STRIP_PIXELS // max(1, batch*width))
+        ss, edge, signed = np.zeros(8), np.zeros(6), 0.
+        for y in range(0, height, step):
+            end = min(y+step, height)
+            core = np.s_[:, y:end, :]
+            values, bins = _depth_statistics(pred[core], gt[core], valid[core], self.edges)
+            ss += values
+            self.bins += bins
+            extended = np.s_[:, y:end+1, :]
+            m = valid[extended]
+            truth = np.where(m, gt[extended], 0.).astype(np.float64)
+            r = np.where(m, pred[extended], 0.).astype(np.float64) - truth
+            signed += float(r[:, :end-y].sum())
+            edge += _edge_sums(r, truth, m, end-y)
         self.total += ss
-        self.bins += bins
-        # The caller supplies the training grid (full frame or legacy subimage).
-        r = np.where(valid, pred, 0.).astype(np.float64) - np.where(valid, gt, 0.).astype(np.float64)
-        mx = valid[..., :, 1:] & valid[..., :, :-1]
-        my = valid[..., 1:, :] & valid[..., :-1, :]
-        self.edge_sum += float(np.abs(np.diff(r, axis=-1)[mx]).sum()
-                               + np.abs(np.diff(r, axis=-2)[my]).sum())
-        self.edge_pairs += int(mx.sum() + my.sum())
-        return scores(ss)
+        self.signed_error += signed
+        self.edge_sums += edge
+        return dict(**scores(ss), bias_m=signed/ss[0] if ss[0] else None, detail=_detail(edge))
 
     def result(self):
         result = scores(self.total)
         l1 = result['mae_m']
-        edge = self.edge_sum / self.edge_pairs if self.edge_pairs else 0.
+        pairs, error = self.edge_sums[:2]
+        edge = error / pairs if pairs else 0.
         result.update(depth_l1=l1, depth_edge=edge if l1 is not None else None,
-                      edge_pairs=self.edge_pairs,
+                      edge_pairs=int(pairs), detail=_detail(self.edge_sums),
+                      bias_m=self.signed_error/self.total[0] if self.total[0] else None,
                       loss=None if l1 is None else self.c['depth_l1_weight']*l1 + self.c['depth_edge_weight']*edge)
         result['depth_bins'] = [dict(lower_m=lo, upper_m=hi,
                                     upper_inclusive=(i == len(self.bins)-1),

@@ -1,4 +1,5 @@
 from pathlib import Path
+import csv
 import json
 import numpy as np
 import tifffile
@@ -6,6 +7,7 @@ from PIL import Image, ImageDraw
 
 PREVIEW_GAP = 92
 PREVIEW_TOP = 26
+INVALID_GT_RGB = (128, 128, 128)
 
 
 def preview(path,y,z,c,gt=None,full_resolution=False):
@@ -23,7 +25,11 @@ def preview(path,y,z,c,gt=None,full_resolution=False):
         for row in range(0, h, 128):
             strip = panels[index][row:row+128]
             values = np.clip(strip, 0, 1) if index == 0 else depth(strip)
-            piece = Image.fromarray((values * 255).round().astype(np.uint8))
+            pixels = (values * 255).round().astype(np.uint8)
+            if index == 2:
+                # read_pair uses zero for excluded GT. A valid near point stays blue.
+                pixels[~np.isfinite(strip) | (strip <= 0)] = INVALID_GT_RGB
+            piece = Image.fromarray(pixels)
             canvas.paste(piece, (x, top + row))
 
     if not full_resolution:
@@ -49,6 +55,9 @@ def preview(path,y,z,c,gt=None,full_resolution=False):
         else:
             canvas.paste(im.crop((left, 0, right, height)), (offset, PREVIEW_TOP))
         draw.text((offset+5,5), label, fill='black')
+        if i == 2 and right - left >= 150:
+            draw.rectangle((offset+62, 6, offset+72, 16), fill=INVALID_GT_RGB)
+            draw.text((offset+78, 5), 'Excluded GT', fill='black')
         offset += right - left
         if i:
             x=offset+8;top=PREVIEW_TOP
@@ -92,10 +101,11 @@ def read_test_panels(path):
         return gt, pred
 
 
-def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True,measurement_valid=None):
+def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True,measurement_valid=None,*,save_npz=True):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     if save_arrays:
         tifffile.imwrite(folder/(name+'_depth_m.tiff'),z.astype(np.float32, copy=False),photometric='minisblack')
+    if save_arrays and save_npz:
         metadata = dict(g)
         if 'tile_plan' not in g:
             metadata.update(phase_mask_mode=c.get('phase_mask_mode', 'regular'),
@@ -104,8 +114,8 @@ def save_result(folder,name,y,z,g,c,gt=None,save_arrays=True,measurement_valid=N
         if gt is not None:arrays['gt_m']=gt
         if measurement_valid is not None:
             arrays['measurement_valid'] = measurement_valid
-        save_npz = np.savez if c.get('fast_reconstruction_export', False) else np.savez_compressed
-        save_npz(folder/(name+'.npz'), **arrays)
+        writer = np.savez if c.get('fast_reconstruction_export', False) else np.savez_compressed
+        writer(folder/(name+'.npz'), **arrays)
     preview(folder/(name+'.png'),y,z,c,gt,full_resolution=True)
 
 def plot_test_bins(folder, result):
@@ -116,22 +126,45 @@ def plot_test_bins(folder, result):
 
     bins = result['depth_bins']
     centers = [(b['lower_m'] + b['upper_m']) / 2 for b in bins]
-    fig, (population, accuracy) = plt.subplots(2, 1, figsize=(9, 6), sharex=True,
-                                              constrained_layout=True)
+    fig, axes = plt.subplots(4, 1, figsize=(10, 9), sharex=True, constrained_layout=True)
     try:
-        for ax, key, label, color in (
-            (population, 'pixel_fraction', 'Share of all valid test pixels (%)', '#28647d'),
-            (accuracy, 'accuracy_3pct', 'Within 3% of GT in bin (%)', '#b75530'),
+        for ax, key, label, color, scale in (
+            (axes[0], 'mae_m', 'MAE (m)', '#923c28', 1),
+            (axes[1], 'delta1', 'Delta 1 (%)', '#2b596f', 100),
+            (axes[2], 'accuracy_3pct', 'Accuracy (%)\nwithin 3% of GT', '#217353', 100),
+            (axes[3], 'pixel_fraction', 'Valid pixel share (%)', '#635188', 100),
         ):
-            values = [float('nan') if b[key] is None else 100*b[key] for b in bins]
+            # Undefined scores break the curve. An observed empty bin's share is zero.
+            values = [np.nan if b[key] is None else scale*b[key] for b in bins]
             ax.plot(centers, values, 'o-', markersize=3, color=color)
             ax.set_ylabel(label)
             ax.grid(alpha=.25)
-        population.set_ylim(bottom=0)
-        accuracy.set_ylim(-2, 102)
-        accuracy.set_xlabel('Ground-truth depth bin center (m)')
+            if key in ('delta1', 'accuracy_3pct'):
+                ax.set_ylim(-2, 102)
+            else:
+                ax.set_ylim(bottom=0)
+        axes[-1].set_xlim(bins[0]['lower_m'], bins[-1]['upper_m'])
+        axes[-1].set_xlabel('Ground-truth depth bin center (m)')
         width = result['evaluation']['bin_width_m']
-        fig.suptitle(f"Epoch {result['epoch']} — test reconstruction in {width:g} m bins")
+        split = result['evaluation'].get('split', '')
+        title = f'{split} reconstruction'.strip()
+        fig.suptitle(f"Epoch {result['epoch']} — {title} in {width:g} m bins")
         fig.savefig(Path(folder)/'depth_bins.png', dpi=160)
     finally:
         plt.close(fig)
+
+
+def write_depth_report(folder, result):
+    """Write the same pixel-pooled metrics to both machine-readable and visual reports."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+    (folder / 'metrics.json').write_text(data, encoding='utf-8')
+    fields = ['lower_m', 'upper_m', 'upper_inclusive', 'valid_pixels', 'pixel_fraction',
+              'within_3pct_pixels', 'accuracy_3pct', 'mae_m', 'abs_rel', 'rmse_m',
+              'delta1', 'delta2', 'delta3']
+    with (folder / 'depth_bins.csv').open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(result['depth_bins'])
+    plot_test_bins(folder, result)

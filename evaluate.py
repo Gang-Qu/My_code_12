@@ -1,32 +1,52 @@
-"""Each evaluation starts from paired full images in the raw test folders."""
+"""Evaluate reconstructed full frames, with one vote per supervised sensor pixel."""
 from time import perf_counter
-import csv
-import json
 import numpy as np
 from pathlib import Path
 
 from data import keep_training_frame, paired_files, read_pair, train_depth_threshold
 from metrics import EpochStats
-from outputs import plot_test_bins, save_result
+from outputs import write_depth_report, save_result
 from reconstruct_real import inference_model, inference_options, geometry, reconstruct
 from settings import SETTINGS, tiled, validate_spatial
 from prep_preview import previews
 from sampling import gather
 
 
-def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_images=True):
+def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_images=True, *, split='test'):
+    train = split == 'train'
+    frames = ((image, label, read_pair(image, label, c, training=train)) for image, label in pairs)
+    return evaluate_frames(net, c, frames, folder, device, epoch, skipped_frames=skipped_frames,
+                           export_images=export_images and not train, split=split,
+                           progress_total=len(pairs) if train else None)
+
+
+def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
+                    export_images=False, split='test', train_population=None, progress_total=None):
+    """Stream one whole frame at a time. Both splits use the frozen epoch-end model."""
     validate_spatial(c)
+    if type(c.get('test_save_npz', True)) is not bool:
+        raise ValueError('test_save_npz must be True or False')
     threshold = train_depth_threshold(c)
     net.eval()
     stats = EpochStats(c)
     rows = []
     skipped = list(skipped_frames)
     folder.mkdir(parents=True, exist_ok=True)
-    for i, (image, label) in enumerate(pairs):
-        start = perf_counter()
-        y, gt, valid, meta = read_pair(image, label, c)
-        if not keep_training_frame(meta, threshold):
+    begin = start = perf_counter()
+    if progress_total:
+        print(f"\n[train eval] epoch={epoch} full frames=0/{progress_total}", flush=True)
+
+    def progress(n):
+        if progress_total and (n == 1 or n % 10 == 0 or n == progress_total):
+            eta = (perf_counter()-begin) * (progress_total-n) / n
+            print(f"[train eval] epoch={epoch} full frames={n}/{progress_total} ETA={eta:.0f}s",
+                  end='\n' if n == progress_total else '\r', flush=True)
+
+    for i, (image, label, (y, gt, valid, meta)) in enumerate(frames):
+        if train_population is None and not keep_training_frame(meta, threshold):
             skipped.append(str(label))
+            progress(i+1)
+            start = perf_counter()
             continue
         ready = perf_counter()
         show_mask = not tiled(c) and export_images and not rows and c.get('save_sampling_preview', False)
@@ -38,6 +58,8 @@ def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_ima
             pred = reconstruct(net, y, c, device)
         inferred = perf_counter()
         rows.append(dict(source=image.name, **stats.update(pred[None], gt[None], valid[None])))
+        if 'pixel_counts' in meta:
+            rows[-1]['pixel_counts'] = meta['pixel_counts']
         scored = perf_counter()
         if show_mask:
             folder.mkdir(parents=True, exist_ok=True)
@@ -45,33 +67,46 @@ def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_ima
             previews(sample_dir, i, y, gt, valid, *(gather(a, coords) for a in (y, gt, valid)), c)
             np.save(sample_dir / 'coords_yx.npy', coords)
         if export_images:
-            save_result(folder, f'{i:04d}_{image.stem}', y, pred, geometry(y, c, meta), c, gt)
+            save_result(folder, f'{i:04d}_{image.stem}', y, pred, geometry(y, c, meta), c, gt,
+                        save_npz=c.get('test_save_npz', True))
         if c.get('profile_reconstruction'):
             times = dict(read_crop=ready-start, reconstruct=inferred-ready,
                          metrics=scored-inferred, export=perf_counter()-scored)
             rows[-1]['timing_s'] = times
             print(f'{image.name} {y.shape}: ' + ' '.join(f'{k}={v:.3f}s' for k, v in times.items()), flush=True)
+        del y, gt, valid, pred
+        progress(i+1)
+        start = perf_counter()
     result = dict(**stats.result(), epoch=epoch, per_image=rows, skipped_frames=skipped,
-                  evaluation=dict(min_depth_in_range_percent=threshold, retained_frames=len(rows),
+                  evaluation=dict(split=split,
+                                  min_depth_in_range_percent=threshold, retained_frames=len(rows),
                                   total_frames=len(rows) + len(skipped), bin_width_m=.1, relative_error_limit=.03,
                                   rule='abs(pred-gt)/gt <= 0.03', config=c))
-    (folder / 'metrics.json').write_text(json.dumps(result, indent=2, allow_nan=False))
-    fields = ['lower_m', 'upper_m', 'upper_inclusive', 'valid_pixels', 'pixel_fraction',
-              'within_3pct_pixels', 'accuracy_3pct']
-    with (folder / 'depth_bins.csv').open('w', encoding='utf-8', newline='') as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction='ignore')
-        writer.writeheader()
-        writer.writerows(result['depth_bins'])
-    plot_test_bins(folder, result)
+    if train_population is not None:
+        result['evaluation'].update(eligible_train_frames=train_population,
+                                    fixed_subset=len(rows) < train_population)
+    write_depth_report(folder, result)
     return result
 
 
+def standalone(settings):
+    split = settings.get('standalone_eval_split', 'test')
+    if split not in ('train', 'test'):
+        raise ValueError("standalone_eval_split must be 'train' or 'test'")
+    training = split == 'train'
+    folder = Path(settings['output']) / ('evaluation_train' if training else 'evaluation')
+    net, config, label = inference_model(settings, folder / 'weight_load.json')
+    config.update(strict_inference_weights=settings['strict_inference_weights'],
+                  min_train_depth_percent=train_depth_threshold(settings),
+                  test_save_npz=settings.get('test_save_npz', True), standalone_eval_split=split,
+                  train_image_extensions=settings['train_image_extensions'],
+                  val_image_extensions=settings['val_image_extensions'], depth_extensions=settings['depth_extensions'],
+                  **inference_options(settings))
+    prefix = 'train' if training else 'val'
+    config.update({prefix+key: settings[prefix+key] for key in ('_y', '_depth')})
+    pairs = paired_files(settings[prefix+'_y'], settings[prefix+'_depth'], training=training, config=config)
+    return evaluate(net, config, pairs, folder, settings['device'], label, split=split)
+
+
 if __name__ == '__main__':
-    folder = Path(SETTINGS['output']) / 'evaluation'
-    net, config, label = inference_model(SETTINGS, folder / 'weight_load.json')
-    config['strict_inference_weights'] = SETTINGS['strict_inference_weights']
-    config['min_train_depth_percent'] = train_depth_threshold(SETTINGS)
-    config.update(val_image_extensions=SETTINGS['val_image_extensions'], depth_extensions=SETTINGS['depth_extensions'],
-                  **inference_options(SETTINGS))
-    pairs = paired_files(SETTINGS['val_y'], SETTINGS['val_depth'], config=config)
-    evaluate(net, config, pairs, folder, SETTINGS['device'], label)
+    standalone(SETTINGS)

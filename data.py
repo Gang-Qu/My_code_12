@@ -196,8 +196,19 @@ def read_pair(image, depth, c, training=False, audit=None):
     region, meta = center_region(source_hw, y.shape, c)
     if sensor_meta is not None:
         apply_sensor_crop(meta, sensor_meta)
-    meta.update(depth_in_range_percent=100 * int(in_range[region].sum()) / in_range[region].size,
-                supervised_pixels=int(valid[region].sum()))
+    inside = int(np.count_nonzero(in_range[region]))
+    supervised = int(np.count_nonzero(valid[region]))
+    pixels = in_range[region].size
+    # Record causes before zero-filling. Avoid scanning/copying valid depths again.
+    below = above = 0
+    if inside != pixels:
+        excluded = z[region][~in_range[region]]
+        below = int(np.count_nonzero((excluded > 0) & (excluded < c['depth_min'])))
+        above = int(np.count_nonzero(np.isfinite(excluded) & (excluded > c['depth_max'])))
+    meta.update(depth_in_range_percent=100 * inside / pixels, supervised_pixels=supervised,
+                pixel_counts=dict(pixels=pixels, below=below, above=above,
+                                  nonfinite_or_nonpositive=pixels-inside-below-above,
+                                  invalid_measurement_in_range=inside-supervised, supervised=supervised))
     if audit is not None:
         audit.update(meta)
         audit.update(crop=depth_counts(z[region], c['depth_min'], c['depth_max']))

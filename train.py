@@ -12,13 +12,14 @@ import numpy as np
 import torch
 
 from data import TIFF_EXT, configured_extensions, paired_files, read_pair, keep_training_frame, train_depth_threshold
-from evaluate import evaluate
+from evaluate import evaluate, evaluate_frames
+from lr_schedule import make_scheduler, update_scheduler
 from depth_audit import audit_pair, write_audit
 from metrics import loss_terms, make_amp
 from model import DepthModel
 from outputs import save_result
 from prepare_dataset import digest, signature
-from reconstruct_real import geometry, run_real, sampling_rule
+from reconstruct_real import reconstruct, run_real, sampling_rule
 from sampling import LEGACY_RULE, RULE, restore
 from settings import SETTINGS, tiled, validate_spatial
 from tile_training import training_windows, overlap_loss
@@ -232,10 +233,62 @@ def optimization_batches(frames, c, epoch):
         for origins in training_windows(valid, c, epoch, idx):
             regions = [np.s_[r:r+h, x:x+w] for r, x in origins]
             crops = tuple(np.stack([array[region] for region in regions]) for array in (y, gt, valid))
-            info = dict(meta, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
+            # Keep a CPU reference only. Never transfer the full frame for backprop.
+            info = dict(meta, source_frame=frame, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
             yield idx, (*crops, info), wait + (perf_counter() - start)
             wait = 0.
             start = perf_counter()
+
+
+def whole_frame(frame, row, c):
+    """Return the uncropped-by-window training input, including legacy prepared samples."""
+    if tiled(c):
+        return frame[3].get('source_frame', frame)
+    if c.get('training_input', 'prepared') == 'raw':
+        return frame
+    coords = torch.from_numpy(frame[3])
+    arrays = [restore(torch.from_numpy(a), coords, row['hw']).numpy() for a in frame[:3]]
+    return (*arrays, dict(hw=row['hw']))
+
+
+def train_image_name(row):
+    return Path(row['image'] if 'image' in row else row.get('source') or row['file'])
+
+
+def preview_training_frame(net, c, device, folder, epoch, step, row, frame):
+    y, gt, valid, meta = whole_frame(frame, row, c)
+    was_training = net.training
+    try:
+        net.eval()
+        depth = reconstruct(net, y, c, device, meta=meta)
+    finally:
+        net.train(was_training)
+    source = train_image_name(row)
+    name = f'epoch{epoch:03d}_iter{step:06d}_{source.stem}'
+    save_result(folder, name, y, depth, meta, c, gt, save_arrays=False)
+    summary = dict(epoch=epoch, step=step, source=source.name, preview=name+'.png', hw=list(y.shape),
+                   supervised_fraction=float(valid.mean()), pixel_counts=meta.get('pixel_counts'))
+    if tiled(c):
+        summary.update(window_origins_yx=frame[3]['window_origins_yx'],
+                       window_supervised_fractions=frame[2].mean(axis=(1, 2)).tolist())
+    with (folder/'previews.jsonl').open('a', encoding='utf8') as stream:
+        stream.write(json.dumps(summary, ensure_ascii=False, allow_nan=False) + '\n')
+
+
+def evaluate_training(net, c, rows, folder, device, epoch):
+    limit = c.get('train_eval_max_frames')
+    indices = list(range(len(rows)))
+    if limit is not None and limit < len(rows):
+        indices = sorted(np.random.default_rng(c['seed']).choice(len(rows), limit, replace=False).tolist())
+
+    def frames():
+        raw = c.get('training_input', 'prepared') == 'raw'
+        for idx, frame, _ in training_frames(rows, indices, c, raw, False, train_depth_threshold(c)):
+            row = rows[idx]
+            yield train_image_name(row), None, whole_frame(frame, row, c)
+
+    return evaluate_frames(net, c, frames(), folder, device, epoch, split='train',
+                           train_population=len(rows), progress_total=len(indices))
 
 
 class TrainingStepTimer:
@@ -265,7 +318,7 @@ def show_progress(epoch, epochs, step, steps, loss, metrics=None):
     if not tty and metrics is None:
         return
     width = max(1, shutil.get_terminal_size((100, 24)).columns - 1)
-    left = f'loss={loss:.6f}'
+    left = f'loss={loss:.6f}' if metrics is None else f'mean_loss={loss:.6f}'
     if metrics is not None:
         mae, acc = metrics['mae_m'], metrics['accuracy_3pct']
         detail = (f' test_MAE={mae:.4f} acc3%={acc:.1%}' if mae is not None else ' test=n/a')
@@ -292,6 +345,16 @@ def train(c):
     export_every = c.get('test_export_every', 1)
     if type(export_every) is not int or export_every < 1:
         raise ValueError('test_export_every must be a positive integer')
+    preview_every = c.get('train_save_every', 200)
+    eval_every = c.get('train_eval_every', 5)
+    for key, value in [('train_save_every', preview_every), ('train_eval_every', eval_every)]:
+        if type(value) is not int or value < 0:
+            raise ValueError(f'{key} must be a nonnegative integer (0 disables it)')
+    limit = c.get('train_eval_max_frames')
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError('train_eval_max_frames must be None or a positive integer')
+    if type(c.get('test_save_npz', True)) is not bool:
+        raise ValueError('test_save_npz must be True or False')
     profile_limit = c.get('profile_train_steps', 0)
     if type(profile_limit) is not int or profile_limit < 0:
         raise ValueError('profile_train_steps must be a nonnegative integer')
@@ -327,13 +390,15 @@ def train(c):
               f"不兼容 {len(detail['incompatible'])}。{report['sources'][key]}", flush=True)
     print(f"{net.backend.upper()} 初始化来源：{report[f'final_{net.backend}_source']}，逐项来源见 weight_load.json", flush=True)
     opt = optimizer_for(net, c)
+    scheduler = make_scheduler(opt, c)
     amp, dtype, scaler = make_amp(c, device)
     for epoch in range(1, c['epochs'] + 1):
+        train_folder = run/'train'/f'epoch{epoch:03d}'
         net.train()
         empty_indices = set()
         step = 0
         sums = {}
-        tile_count = pair_count = 0
+        tile_count = pair_count = valid_visits = total_visits = 0
         order = torch.randperm(len(rows)).tolist()
         check_frame = not audit_enabled and epoch == 1
         frames = training_frames(rows, order, c, raw_input, check_frame, threshold)
@@ -370,15 +435,17 @@ def train(c):
             if native:
                 terms = loss_terms(pred, gt, valid, c)
                 tile_count += len(starts)
+                valid_visits += int(np.count_nonzero(frame[2]))
+                total_visits += frame[2].size
                 weight = c.get('overlap_loss_weight', .05)
                 if weight > 0:
                     pair_count += len(starts) // 2
                     terms['overlap_l1'] = overlap_loss(pred, valid, starts)
                     terms['loss'] = terms['loss'] + weight * terms['overlap_l1']
-                for name, value in terms.items():
-                    sums[name] = sums.get(name, 0.) + value.detach()
             else:
                 terms = loss_terms(pred[None], gt[None], valid[None], c)
+            for name, value in terms.items():
+                sums[name] = sums.get(name, 0.) + value.detach()
             if timer:
                 timer.mark('loss')
             scaler.scale(terms['loss']).backward()
@@ -393,16 +460,8 @@ def train(c):
             last_loss = terms['loss'].detach()
             if sys.stdout.isatty():
                 show_progress(epoch, c['epochs'], step, (len(rows)-len(empty_indices))*batches_per_frame, last_loss.item())
-            if step == 1 or step % c['train_save_every'] == 0:
-                name = f'epoch{epoch:03d}_iter{step:06d}'
-                if native:
-                    r, x = starts[0]
-                    save_result(run/'train', f'{name}_y{r}_x{x}', frame[0][0],
-                                pred[0].detach().cpu().numpy(), {}, c, frame[1][0], save_arrays=False)
-                else:
-                    raw = (y if sample_online else restore(y, coords, hw)).cpu().numpy()
-                    save_result(run/'train', name, raw, pred.detach().cpu().numpy(),
-                                geometry(raw, c, meta if raw_input else None), c, gt.cpu().numpy(), save_arrays=False)
+            if preview_every and (step == 1 or step % preview_every == 0):
+                preview_training_frame(net, c, device, train_folder, epoch, step, rows[idx], frame)
             if timer:
                 timer.mark('progress_and_preview')
                 profiled += 1
@@ -448,6 +507,7 @@ def train(c):
             raise ValueError(no_supervision)
         if native:
             summary = dict(epoch=epoch, updates=step, windows=tile_count, overlapping_pairs=pair_count,
+                           window_supervised_fraction=valid_visits/total_visits,
                            **{key: value.item()/step for key, value in sums.items()})
             with (run / 'tile_training.jsonl').open('a', encoding='utf8') as stream:
                 stream.write(json.dumps(summary, allow_nan=False) + '\n')
@@ -455,11 +515,19 @@ def train(c):
         torch.save(dict(model=net.state_dict(), config=c, rule=sampling_rule(c), epoch=epoch), path)
         result = evaluate(net, c, pairs, run/'test'/f'epoch{epoch:03d}', device, epoch,
                           skipped_frames=skipped_val, export_images=epoch == c['epochs'] or epoch % export_every == 0)
+        rates = update_scheduler(scheduler, opt, c, result)
+        with (run/'learning_rates.jsonl').open('a', encoding='utf8') as stream:
+            stream.write(json.dumps(dict(epoch=epoch, **rates), allow_nan=False) + '\n')
+        if rates['reduced']:
+            print(f"\n[plateau] epoch={epoch} {rates['metric']}={rates['metric_value']:.6g} "
+                  f"lr={rates['lr_before']} -> {rates['lr_after']}", flush=True)
         if not audit_enabled and epoch == 1:
             skipped_val = result['skipped_frames']
             excluded = set(skipped_val)
             pairs = [pair for pair in pairs if str(pair[1]) not in excluded]
-        show_progress(epoch, c['epochs'], step, step, last_loss.item(), result)
+        if eval_every and epoch % eval_every == 0:
+            evaluate_training(net, c, rows, train_folder, device, epoch)
+        show_progress(epoch, c['epochs'], step, step, sums['loss'].item()/step, result)
         if c['real_each_epoch']:
             run_real(net, c, run/'real'/f'epoch{epoch:03d}', device)
     return run

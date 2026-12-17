@@ -39,6 +39,9 @@ class DepthFilterTests(unittest.TestCase):
                     np.testing.assert_array_equal(valid[1, :4], [False, True, True, False])
                     np.testing.assert_array_equal(gt[valid], z[2:7, 3:10][valid])
                     self.assertEqual(info['supervised_pixels'], 33)
+                    self.assertEqual(info['pixel_counts'], dict(pixels=35, above=1, below=1,
+                                     invalid_measurement_in_range=0, nonfinite_or_nonpositive=0,
+                                     supervised=33))
                     self.assertTrue(keep_training_frame(info, train_depth_threshold(c)))
 
     def test_native_pairs_reject_misaligned_gt_and_allow_explicit_resize(self):
@@ -207,6 +210,7 @@ class DepthFilterTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             c = dict(self.fixture(root), dataset_audit=False, epochs=2, test_export_every=2,
+                     train_eval_every=2, test_save_npz=False,
                      train_prefetch=True, profile_train_steps=1, batch_size=6)
             torch.save(DepthModel(c, load_pretrained=False).da.state_dict(), c['da_weights'])
             with patch('depth_audit.depth_counts', side_effect=AssertionError('audit was enabled')):
@@ -224,8 +228,16 @@ class DepthFilterTests(unittest.TestCase):
                     self.assertGreater(profile['seconds']['backward'], 0)
                     self.assertFalse((run/'depth_range_audit.json').exists())
                     for epoch in (1, 2):
+                        train_path = run/f'train/epoch{epoch:03d}'
+                        self.assertTrue((train_path/'previews.jsonl').is_file())
+                        self.assertEqual((train_path/'metrics.json').exists(), epoch == 2)
+                        if epoch == 2:
+                            tr = json.loads((train_path/'metrics.json').read_text())
+                            self.assertEqual(tr['valid_pixels'], 3)
+                            self.assertEqual(tr['evaluation']['eligible_train_frames'], 1)
                         stats = json.loads((run/f'test/epoch{epoch:03d}/metrics.json').read_text())
                         directory = run/f'test/epoch{epoch:03d}'
+                        self.assertFalse(list(directory.glob('*.npz')))
                         self.assertTrue((directory/'depth_bins.png').is_file())
                         self.assertEqual(bool(list(directory.glob('*_depth_m.tiff'))), epoch == 2)
                         self.assertEqual(stats['valid_pixels'], 3)

@@ -55,11 +55,18 @@ SETTINGS = dict(
     train_prefetch=False,  # overlap one CPU frame read with current training step
     profile_reconstruction=False,  # per-frame read, inference, metrics and export wall times
     lr_encoder=1e-6, lr_decoder=5e-6, lr_extra=1e-5, seed=41,
+    lr_scheduler='none',  # 'plateau' 按 val_y / val_depth 的整图结果调节，'none' 固定
+    plateau_metric='mae_m',  # mae_m / loss 越低越好，delta1 / accuracy_3pct 越高越好
+    plateau_factor=.5, plateau_patience=5, plateau_threshold=.001, plateau_min_ratio=.05,
     checkpoint_da_activations=False,  # DA: recompute microbatches on backward
     checkpoint_yolo_activations=False,  # YOLO: enable for memory-limited full-frame training
     amp=True, amp_dtype='float16', depth_l1_weight=1., depth_edge_weight=.1,
     test_export_every=1,  # full-resolution test files every N epochs and the final epoch
-    real_each_epoch=False, train_save_every=200,
+    test_save_npz=True,  # False 只关闭仿真测试 NPZ，保留 PNG、米制 TIFF 和指标
+    standalone_eval_split='test',  # 仅 evaluate.py，'train' 用现有权重评估原始训练集整图，只存统计
+    real_each_epoch=False, train_save_every=200,  # 每轮第 1 步和每 N 步保存当前帧整图，0 关闭
+    train_eval_every=5,  # 每 N 轮使用本轮最终权重重新评估训练集整图，0 关闭
+    train_eval_max_frames=None,  # None 全部合格帧，正整数则按 seed 固定抽取至多该数量
 )
 
 

@@ -5,10 +5,13 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
+from PIL import Image
 import tifffile
 import torch
 
+from evaluate import standalone
 from model import DepthModel, load_training_weights
+from outputs import PREVIEW_GAP, PREVIEW_TOP
 from reconstruct_real import inference_model, reconstruct, resolve_inference_geometry
 from settings import SETTINGS, validate_spatial
 from train import check_split_overlap, train
@@ -29,7 +32,8 @@ class NativePipeline(unittest.TestCase):
     def test_train_validate_real_and_replay(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            c = dict(self.c, output=str(root/'out'), da_weights=str(root/'init.pth'))
+            c = dict(self.c, output=str(root/'out'), da_weights=str(root/'init.pth'),
+                     train_eval_every=1, lr_scheduler='plateau')
             rng = np.random.default_rng(133)
             for key in ('train', 'val'):
                 for suffix in ('_y', '_depth'):
@@ -45,6 +49,21 @@ class NativePipeline(unittest.TestCase):
             c['real_dir'] = c['val_y']
             torch.save(DepthModel(c, load_pretrained=False).da.state_dict(), c['da_weights'])
             run = train(c)
+            training = run/'train/epoch001'
+            info = json.loads((training/'previews.jsonl').read_text())
+            self.assertEqual(info['hw'], [81, 104])
+            self.assertEqual(info['pixel_counts']['nonfinite_or_nonpositive'], 1)
+            self.assertEqual(len(info['window_supervised_fractions']), 2)
+            with Image.open(training/info['preview']) as preview:
+                self.assertEqual(preview.width, 3*104+2*PREVIEW_GAP)
+                self.assertEqual(preview.getpixel((2*104+PREVIEW_GAP, PREVIEW_TOP)), (128,)*3)
+            self.assertFalse(list(training.glob('*.npz')))
+            metrics = json.loads((training/'metrics.json').read_text())
+            self.assertEqual(metrics['valid_pixels'], a.size-1)
+            self.assertEqual(metrics['evaluation']['split'], 'train')
+            self.assertEqual(len(metrics['depth_bins']), 84)
+            self.assertTrue((training/'depth_bins.png').exists())
+            self.assertEqual(sum(b['valid_pixels'] for b in metrics['depth_bins']), a.size-1)
             train_row = json.loads((run/'tile_training.jsonl').read_text())
             self.assertEqual((train_row['updates'], train_row['windows'], train_row['overlapping_pairs']), (2, 4, 2))
             self.assertAlmostEqual(train_row['loss'], train_row['depth_l1'] + .1 * train_row['depth_edge']
@@ -55,6 +74,9 @@ class NativePipeline(unittest.TestCase):
                 self.assertEqual(batch['part_hw'], [42, 56])
                 self.assertTrue(all(15 <= y <= 54 and 28 <= x <= 76 for y, x in batch['window_origins_yx']))
             test = run/'test/epoch001'
+            rates = json.loads((run/'learning_rates.jsonl').read_text())
+            self.assertEqual(rates['metric_value'], json.loads((test/'metrics.json').read_text())['mae_m'])
+            self.assertEqual(rates['lr_scheduler'], 'plateau')
             self.assertEqual(json.loads((test/'metrics.json').read_text())['valid_pixels'], a.size-1)
             with np.load(test/'0000_a.npz') as f:
                 geom = json.loads(f['geometry_json'].item())
@@ -64,6 +86,11 @@ class NativePipeline(unittest.TestCase):
             self.assertEqual(pred.shape, a.shape)
             np.testing.assert_array_equal(pred, tifffile.imread(run/'real/epoch001/0000_a_depth_m.tiff'))
             replay = dict(c, inference_checkpoint=str(run/'checkpoints/epoch_001.pt'))
+            train_replay = standalone(dict(replay, standalone_eval_split='train', val_y='unused'))
+            for key in ('mae_m', 'delta1', 'accuracy_3pct', 'detail', 'depth_bins'):
+                self.assertEqual(train_replay[key], metrics[key])
+            self.assertTrue((root/'out/evaluation_train/metrics.json').exists())
+            self.assertFalse(list((root/'out/evaluation_train').glob('*.npz')))
             net, cfg, _ = inference_model(replay, root/'weights.json')
             self.assertGreater(net.coord_embed.weight.abs().max().item(), 0)
             np.testing.assert_array_equal(reconstruct(net, a, cfg, 'cpu', meta=geom), pred)
