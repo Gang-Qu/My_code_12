@@ -7,7 +7,7 @@ from tempfile import mkdtemp
 import numpy as np
 
 from data import configured_extensions, paired_files, read_pair, keep_training_frame, train_depth_threshold
-from sampling import RULE, fixed_coords, gather
+from sampling import RULE, REGULAR_RULE, fixed_coords, gather
 from settings import SETTINGS, tiled
 from depth_audit import write_audit
 from prep_preview import previews
@@ -17,12 +17,13 @@ PREP_KEYS = ('phase_mask_mode', 'phase_mask_seed', 'phase_grid_xy', 'center_crop
 
 
 def signature(c):
-    if c['phase_mask_mode'] not in ('fixed', 'learned'):
+    if c['phase_mask_mode'] not in ('regular', 'fixed', 'learned'):
         raise ValueError("Unknown phase_mask_mode")
     if type(c['phase_mask_seed']) is not int or c['phase_mask_seed'] < 0:
         raise ValueError('phase_mask_seed must be a nonnegative integer')
     # Optional NPZ always stores the fixed, lossless base partition.
-    result = {**{key: c[key] for key in PREP_KEYS}, 'phase_mask_mode': 'fixed'}
+    mode = 'regular' if c['phase_mask_mode'] == 'regular' else 'fixed'
+    result = {**{key: c[key] for key in PREP_KEYS}, 'phase_mask_mode': mode}
     if c.get('sim_camera_profile'):
         result['sim_camera_sha256'] = digest(Path(c['sim_camera_profile']).expanduser())
         result['repair_hot_pixels'] = c.get('repair_hot_pixels', True)
@@ -38,7 +39,9 @@ def prepare(c):
     if tiled(c):
         raise ValueError("spatial_mode='tiles' 请直接运行 train.py，prepare_dataset.py 仅用于 phase 缓存")
     threshold = train_depth_threshold(c)
-    manifest = dict(min_train_depth_percent=threshold, rule=RULE, preprocessing=signature(c), train=[], skipped_train=[])
+    regular = c['phase_mask_mode'] == 'regular'
+    manifest = dict(min_train_depth_percent=threshold, rule=REGULAR_RULE if regular else RULE,
+                    preprocessing=signature(c), train=[], skipped_train=[])
     manifest['input_formats'] = {key: sorted(configured_extensions(c, key))
                                 for key in ('train_image_extensions', 'depth_extensions')}
     pairs = paired_files(c['train_y'], c['train_depth'], training=True, config=c)
@@ -52,7 +55,7 @@ def prepare(c):
             info = audit or dict(source=str(depth), **meta)
             manifest['skipped_train'].append(dict(info, measurement_source=str(image.resolve())))
             continue
-        coords = fixed_coords(y.shape, c['phase_mask_seed'], c['phase_grid_xy'])
+        coords = fixed_coords(y.shape, c['phase_mask_seed'], c['phase_grid_xy'], regular=regular)
         path = generation / f'frame_{i:06d}.npz'
         parts, depths, masks = (gather(a, coords) for a in (y, z, valid))
         np.savez(path, y=parts, depth=depths, valid=masks, coords_yx=coords)

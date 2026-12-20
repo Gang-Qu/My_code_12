@@ -57,7 +57,7 @@ class LearnableRoutingTest(unittest.TestCase):
     def test_dense_online_index_preserves_input_gradient(self):
         torch.set_num_threads(2)
         hw = (42, 84)
-        c = dict(SETTINGS, freeze_da=True)
+        c = dict(SETTINGS, freeze_da=True, phase_grid_xy=[4, 2])
         net = DepthModel(c, load_pretrained=False).eval()
         x = torch.rand(hw, requires_grad=True)
         coords = net.sampling_coords(hw, 'cpu')
@@ -74,7 +74,7 @@ class LearnableRoutingTest(unittest.TestCase):
             root = Path(tmp)
             c = dict(SETTINGS, spatial_mode='phase', training_input='raw', phase_mask_mode='learned', mask_tile_hw=[3, 5],
                      phase_grid_xy=[3, 2], device='cpu', expected_hw=[57, 88], center_crop_hw=[51, 73],
-                     epochs=1, freeze_da=True, lr_mask=.02, output=tmp+'/output',
+                     epochs=1, freeze_da=True, lr_mask=.02, output=tmp+'/output', save_sampling_preview=True,
                      prepared_dir=tmp+'/does_not_exist', da_weights=tmp+'/da.pth')
             for split, k in [('train', 1), ('val', 3)]:
                 for suffix in ['y', 'depth']:

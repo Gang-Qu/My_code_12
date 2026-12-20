@@ -211,7 +211,12 @@ class DepthModel(nn.Module):
             self.yolo = _yolo_adapter().build_yolo(c['yolo_size'])
         else:
             raise ValueError("depth_backend must be 'da' or 'yolo'")
-        self.checkpoint_activations = c.get(f'checkpoint_{self.backend}_activations', False)
+        memory_key = f'checkpoint_{self.backend}_activations'
+        mode = c.get(memory_key, False)
+        if mode != 'auto' and type(mode) is not bool:
+            raise ValueError(f"{memory_key} must be 'auto', True or False")
+        self.checkpoint_activations = not tiled(c) if mode == 'auto' else mode
+        self.phase_refine_rows = c.get('phase_refine_rows', 0)
         self.grid_xy = tuple(c.get('phase_grid_xy', (4, 2)))
         self.register_buffer('_base_grid', None, persistent=False)
         self.register_buffer('_base_linear', None, persistent=False)
@@ -220,8 +225,8 @@ class DepthModel(nn.Module):
         if type(self.mask_seed) is not int or self.mask_seed < 0:
             raise ValueError('phase_mask_seed must be a nonnegative integer')
         self.mask_mode = c['phase_mask_mode']
-        if self.mask_mode not in ('fixed', 'learned'):
-            raise ValueError("phase_mask_mode must be 'fixed' or 'learned'")
+        if self.mask_mode not in ('regular', 'fixed', 'learned'):
+            raise ValueError("phase_mask_mode must be 'regular', 'fixed' or 'learned'")
         self.mask = (LearnedMask(self.grid_xy, c['mask_tile_hw'], self.mask_seed)
                      if self.mask_mode == 'learned' else None)
         self.coord_embed = None
@@ -313,12 +318,14 @@ class DepthModel(nn.Module):
         return depth
 
     def _base_coords(self, hw, device):
-        key = (tuple(hw), self.mask_seed, self.grid_xy)
+        key = (tuple(hw), self.mask_seed, self.grid_xy, self.mask_mode)
         device = torch.device(device)
         if self._grid_key != key or self._base_grid.device != device:
-            self._base_grid = torch.from_numpy(fixed_coords(hw, self.mask_seed, self.grid_xy, persist=self.mask_mode == 'fixed')).to(device)
+            coords = fixed_coords(hw, self.mask_seed, self.grid_xy, persist=self.mask_mode == 'fixed',
+                                  regular=self.mask_mode == 'regular')
+            self._base_grid = torch.from_numpy(coords).to(device)
             y, x = self._base_grid.unbind(-1)
-            linear = (y.long() * hw[1] + x).reshape(-1)
+            linear = y.long().mul_(hw[1]).add_(x).reshape(-1)
             pixels = hw[0] * hw[1]
             if linear.numel() > pixels:
                 # Route each empty slot to its own zero after the real pixels.
@@ -333,6 +340,8 @@ class DepthModel(nn.Module):
         return self.mask.route(base) if self.mask is not None else base
 
     def forward_frame(self, frame, chunk=1, return_coords=False):
+        if frame.ndim != 2 or type(chunk) is not int or chunk < 1:
+            raise ValueError('phase requires a single [H,W] frame and positive integer subimage batch size')
         hw = frame.shape
         base = self._base_coords(hw, frame.device)
         # Training differentiates both the split and its inverse. Deployment needs
@@ -377,5 +386,24 @@ class DepthModel(nn.Module):
     def _refine(self, coarse, y):
         if self.refiner is None:
             return coarse
-        residual = self.refiner(torch.stack((coarse, y))[None])
-        return coarse + residual[0, 0].float()
+        def refine(z, measurement):
+            residual = self.refiner(torch.stack((z, measurement))[None])
+            return z + residual[0, 0].float()
+
+        rows = self.phase_refine_rows
+        if not rows or rows >= coarse.shape[0]:
+            return refine(coarse, y)
+        # Three same-size 3x3 convolutions. Discard the halo on the inner ends
+        # only, so even across strip boundaries each output sees its true neighbors.
+        halo = self.refiner.radius
+        strips = []
+        for start in range(0, coarse.shape[0], rows):
+            end = min(start+rows, coarse.shape[0])
+            top = max(0, start-halo)
+            inputs = coarse[top:end+halo], y[top:end+halo]
+            if self.checkpoint_activations and self.training and torch.is_grad_enabled():
+                result = checkpoint(refine, *inputs, use_reentrant=False)
+            else:
+                result = refine(*inputs)
+            strips.append(result[start-top:end-top])
+        return torch.cat(strips, dim=0)

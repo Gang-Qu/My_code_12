@@ -63,7 +63,7 @@ class DepthFilterTests(unittest.TestCase):
         c = dict(SETTINGS, spatial_mode='phase', dataset_audit=True, min_train_depth_percent=0, prepared_dir=str(root/'prep'), output=str(root/'out'),
                  da_weights=str(root/'da.pt'), expected_hw=None, center_crop_hw=None, depth_min=.5, depth_max=5.,
                  device='cpu', epochs=1, freeze_da=True, use_refiner=True,
-                 save_sampling_preview=False)
+                 save_sampling_preview=False, phase_grid_xy=[4, 2])
         for split, level in [('train', 64), ('val', 96)]:
             for suffix in ('y', 'depth'):
                 folder = root / (split+suffix)

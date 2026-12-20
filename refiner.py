@@ -3,6 +3,8 @@ from torch import nn
 class FrameRefiner(nn.Sequential):
     """Predict a metric depth correction from D0, optionally conditioned on Y."""
 
+    radius = 3
+
     def __init__(self, mode):
         if mode not in ('depth', 'measurement'):
             raise ValueError(f'Unknown refinement mode {mode!r}')

@@ -6,23 +6,24 @@ SETTINGS = dict(
     val_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     real_image_extensions=['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp'],
     depth_extensions=['.tif', '.tiff'],  # paired train/validation depth labels
-    spatial_mode='tiles',  # tiles 连续原生窗口，phase 复现旧交错采样
+    spatial_mode='tiles',  # 'tiles' 连续窗口，'phase' 全图交错采样并按原像素回填
     tile_hw=[588, 812],  # 高、宽。DA 推荐 14 的倍数
     overlap_hw=[140, 140],  # 窗口最小重叠，推理尾窗贴边
     train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
     tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
     overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
     sensor_hw=None, sim_origin_xy=None,  # 默认读 TIFF 元数据，手填原点按一基 x,y
-    inference_geometry='auto',  # auto 新模型使用当前窗口，旧模型按存档。另可选 settings / checkpoint
+    inference_geometry='auto',  # 重放原采样可选 'checkpoint'，强制当前配置可选 'settings'
     expected_hw=None,  # tiles 保留像素间距，phase 可设 [H,W] 缩放
     center_crop_hw=None,  # None 全视场，指定 [H,W] 则只处理中心区域
     resize_before_inference_crop=False,  # test/real: center crop native input by default
-    phase_grid_xy=[4, 2],  # 仅 phase 使用，横向、纵向
+    phase_grid_xy=[8, 8],  # 仅 phase 使用，[横向,纵向]。3672×5496 → 64 张 459×687
     training_input='raw',  # tiles 使用 raw。phase 也可选 prepared
-    phase_mask_mode='fixed', phase_mask_seed=41,  # 'fixed' or 'learned'
+    phase_mask_mode='fixed', phase_mask_seed=41,  # fixed 固定随机互补，regular 等间距，learned 学习互换
+    phase_refine_rows=256,  # 开启 use_refiner 时分条计算整图残差，0 一次计算全图
     mask_tile_hw=[16, 16],  # in grid cells; learned switches shared across frames
     lr_mask=1e-3,
-    save_sampling_preview=True,  # first raw test frame of each epoch
+    save_sampling_preview=False,  # phase 额外导出首帧子图和逐点坐标，整图结果独立保存
 
     black_level=0., white_level=None, gain=1., input_encoding='linear',
     sim_camera_profile='',  # 默认训练/验证读线性 float TIFF。仅使用 camera_uint16 时填写标定 JSON
@@ -48,7 +49,7 @@ SETTINGS = dict(
     strict_inference_weights=True,  # standalone evaluation/real: set False to allow partial replay
     use_coordinate_prior=True, use_refiner=False,  # tiles 注入全传感器绝对坐标，初始权重为零
     freeze_encoder=False, freeze_da=False, attention_backend='sdpa',
-    device='cuda', batch_size=2, inference_batch_size=1, epochs=20,  # tiles 每批连续窗口数
+    device='cuda', batch_size=2, inference_batch_size=1, epochs=20,  # tiles 每批窗口数，phase 每次并行子图数
     inference_precision='float32',  # 'float16' / 'bfloat16' enable CUDA autocast for reconstruction
     fast_reconstruction_export=False,  # uncompressed NPZ and low-compression full-resolution PNG
     profile_train_steps=0,  # e.g. 10: synchronized per-stage times for first N training updates
@@ -58,8 +59,8 @@ SETTINGS = dict(
     lr_scheduler='none',  # 'plateau' 按 val_y / val_depth 的整图结果调节，'none' 固定
     plateau_metric='mae_m',  # mae_m / loss 越低越好，delta1 / accuracy_3pct 越高越好
     plateau_factor=.5, plateau_patience=5, plateau_threshold=.001, plateau_min_ratio=.05,
-    checkpoint_da_activations=False,  # DA: recompute microbatches on backward
-    checkpoint_yolo_activations=False,  # YOLO: enable for memory-limited full-frame training
+    checkpoint_da_activations='auto',  # auto 仅 phase 训练分批重算，亦可明确设 True 或 False
+    checkpoint_yolo_activations='auto',
     amp=True, amp_dtype='float16', depth_l1_weight=1., depth_edge_weight=.1,
     test_export_every=1,  # full-resolution test files every N epochs and the final epoch
     test_save_npz=True,  # False 只关闭仿真测试 NPZ，保留 PNG、米制 TIFF 和指标
@@ -79,13 +80,22 @@ def tiled(c):
 
 def validate_spatial(c, *, training=False):
     if not tiled(c):
+        from sampling import phase_plan
+        phase_plan((1, 1), c.get('phase_grid_xy', [4, 2]))
+        if c.get('phase_mask_mode', 'fixed') not in ('regular', 'fixed', 'learned'):
+            raise ValueError("phase_mask_mode must be 'regular', 'fixed' or 'learned'")
+        rows = c.get('phase_refine_rows', 0)
+        if type(rows) is not int or rows < 0:
+            raise ValueError('phase_refine_rows must be a nonnegative integer')
+        if training and (type(c['batch_size']) is not int or c['batch_size'] < 1):
+            raise ValueError('phase batch_size must be a positive integer')
         return
     from tile_inference import tile_plan
     tile_plan((1, 1), c)
     if c.get('expected_hw') is not None or c.get('resize_before_inference_crop', False):
         raise ValueError("spatial_mode='tiles' requires expected_hw=None and "
                          "resize_before_inference_crop=False to preserve PSF scale")
-    if c.get('phase_mask_mode', 'fixed') != 'fixed':
+    if c.get('phase_mask_mode', 'fixed') not in ('fixed', 'regular'):
         raise ValueError("phase_mask_mode='learned' only applies to spatial_mode='phase'")
     if training:
         if c.get('training_input') != 'raw':

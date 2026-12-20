@@ -20,7 +20,7 @@ from model import DepthModel
 from outputs import save_result
 from prepare_dataset import digest, signature
 from reconstruct_real import reconstruct, run_real, sampling_rule
-from sampling import LEGACY_RULE, RULE, restore
+from sampling import LEGACY_RULE, RULE, REGULAR_RULE, phase_plan, restore
 from settings import SETTINGS, tiled, validate_spatial
 from tile_training import training_windows, overlap_loss
 
@@ -57,7 +57,8 @@ def training_records(c):
     saved = dict(manifest['preprocessing'])
     if manifest['rule'] == LEGACY_RULE:
         saved.update(phase_grid_xy=[4, 2], center_crop_hw=None)
-    if manifest['rule'] not in (LEGACY_RULE, RULE) or saved != signature(c):
+    allowed_rules = (REGULAR_RULE,) if c['phase_mask_mode'] == 'regular' else (LEGACY_RULE, RULE)
+    if manifest['rule'] not in allowed_rules or saved != signature(c):
         raise ValueError('Sampling or preprocessing changed. Run prepare_dataset.py again.')
     extensions = configured_extensions(c, 'train_image_extensions')
     depth_extensions = configured_extensions(c, 'depth_extensions')
@@ -392,6 +393,7 @@ def train(c):
     opt = optimizer_for(net, c)
     scheduler = make_scheduler(opt, c)
     amp, dtype, scaler = make_amp(c, device)
+    phase_shapes = set()
     for epoch in range(1, c['epochs'] + 1):
         train_folder = run/'train'/f'epoch{epoch:03d}'
         net.train()
@@ -419,6 +421,13 @@ def train(c):
                 gt = restore(gt, coords, hw)
                 valid = restore(valid, coords, hw)
             step += 1
+            if not native and hw not in phase_shapes:
+                phase_shapes.add(hw)
+                plan = phase_plan(hw, net.grid_xy)
+                print(f"[phase] frame_hw={hw} mode={net.mask_mode} grid_xy={net.grid_xy} "
+                      f"parts={plan['parts']} part_hw={plan['part_hw']} batch_size={c['batch_size']} "
+                      f"checkpoint_activations={net.checkpoint_activations} "
+                      f"output_hw={hw} (one full-frame loss/update)", flush=True)
             opt.zero_grad(set_to_none=True)
             if timer:
                 timer.mark('transfer_and_prepare')

@@ -115,12 +115,16 @@ def center_region(source_hw, resized_hw, c):
                         crop_origin_yx=[r, col], hw=[ch,cw])
 
 
-def apply_sensor_crop(meta, sensor_meta):
+def apply_sensor_crop(meta, sensor_meta, *, require_full=False):
     """Keep the file-relative crop and record its absolute sensor position separately."""
     if meta['source_hw'] != meta['resized_hw']:
         raise ValueError('Native tiles require expected_hw=None. Resizing changes the PSF scale.')
     origin = [a+b for a, b in zip(sensor_meta['sensor_origin_yx'], meta['crop_origin_yx'])]
     hw = sensor_meta['sensor_hw']
+    if require_full and (any(origin) or tuple(meta['hw']) != tuple(hw)):
+        raise ValueError(f"Using a tiles coordinate prior in phase requires the full sensor. "
+                         f"Got sensor_origin_yx={origin}, frame_hw={meta['hw']}, sensor_hw={hw}. "
+                         "Load the full image or a phase checkpoint trained on the same ROI.")
     if any(i < 0 or i+n > limit for i, n, limit in zip(origin, meta['hw'], hw)):
         raise ValueError(f"Crop sensor_origin_yx={origin}, hw={meta['hw']} outside sensor_hw={hw}")
     meta.update(sensor_hw=list(hw), sensor_origin_yx=origin)
@@ -176,7 +180,7 @@ def keep_training_frame(info, threshold):
 
 
 def read_pair(image, depth, c, training=False, audit=None):
-    sensor_meta = {} if tiled(c) else None
+    sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
     y, valid = measurement(image, c, sensor_meta=sensor_meta)
     source_hw = y.shape
     z = read_array(depth).astype(np.float32) * c['depth_scale']
@@ -195,7 +199,7 @@ def read_pair(image, depth, c, training=False, audit=None):
     valid = valid & in_range
     region, meta = center_region(source_hw, y.shape, c)
     if sensor_meta is not None:
-        apply_sensor_crop(meta, sensor_meta)
+        apply_sensor_crop(meta, sensor_meta, require_full=c.get('phase_require_full_sensor', False))
     inside = int(np.count_nonzero(in_range[region]))
     supervised = int(np.count_nonzero(valid[region]))
     pixels = in_range[region].size

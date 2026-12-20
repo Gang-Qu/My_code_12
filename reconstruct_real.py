@@ -1,4 +1,4 @@
-"""Reconstruct calibrated measurements with native tiles or a legacy phase model."""
+"""Reconstruct calibrated measurements with native tiles or full-frame interleaving."""
 from datetime import datetime
 from time import perf_counter
 import json
@@ -10,7 +10,7 @@ from data import (configured_extensions, image_files, measurement, resize_measur
                   center_region, apply_sensor_crop)
 from model import DepthModel, load_matching_tensors
 from outputs import save_result
-from sampling import RULE, LEGACY_RULE, LEARNED_RULE
+from sampling import RULE, LEGACY_RULE, LEARNED_RULE, REGULAR_RULE, phase_plan
 from settings import SETTINGS, tiled, validate_spatial
 from tile_inference import tile_plan, tiled_predict
 
@@ -62,6 +62,8 @@ def sampling_rule(c):
         return 'native-sensor-tiles-v1'
     if c['phase_mask_mode'] == 'learned':
         return LEARNED_RULE
+    if c['phase_mask_mode'] == 'regular':
+        return REGULAR_RULE
     return RULE if 'phase_grid_xy' in c else LEGACY_RULE
 
 
@@ -70,9 +72,10 @@ def geometry(y, c, meta=None):
         return {**(meta or {}), 'hw': list(y.shape), 'rule': sampling_rule(c),
                 'tile_plan': tile_plan(y.shape, c),
                 'coordinate_origin': 'sensor top-left, zero-based y,x. Window starts relative to ROI.'}
+    grid = c.get('phase_grid_xy', [4, 2])
     return {'hw': list(y.shape), **(meta or {}),
             'rule': sampling_rule(c),
-            'phase_grid_xy': c.get('phase_grid_xy', [4, 2]),
+            'phase_grid_xy': grid, 'phase_plan': phase_plan(y.shape, grid),
             'coordinate_origin': 'crop top-left, zero-based y,x'}
 
 
@@ -82,14 +85,14 @@ def run_real(net, c, folder, device):
     extensions = configured_extensions(c, 'real_image_extensions')
     for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
         start = perf_counter()
-        sensor_meta = {} if tiled(c) else None
+        sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
         y, valid = measurement(image, c, real=True, sensor_meta=sensor_meta)
         source_hw = y.shape
         if c.get('resize_before_inference_crop', False):
             y, valid = resize_measurement(y, valid, c['expected_hw'])
         region, meta = center_region(source_hw, y.shape, c)
         if sensor_meta is not None:
-            apply_sensor_crop(meta, sensor_meta)
+            apply_sensor_crop(meta, sensor_meta, require_full=c.get('phase_require_full_sensor', False))
         y = y[region]
         valid = valid[region]
         meta['usable_fraction'] = float(valid.mean())
@@ -136,16 +139,20 @@ def resolve_inference_geometry(net, config, settings):
     if source not in ('auto', 'settings', 'checkpoint'):
         raise ValueError("inference_geometry must be 'auto', 'settings' or 'checkpoint'")
     old_tiles = tiled(config)
-    current = source == 'settings' or (source == 'auto' and old_tiles)
+    # Preserve a phase checkpoint if the script was left at the tiles default.
+    current = source == 'settings' or (source == 'auto' and (old_tiles or not tiled(settings)))
+    config.pop('phase_require_full_sensor', None)
     if current:
         if old_tiles != tiled(settings):
-            if source != 'settings':
-                raise ValueError("Changing sampling mode requires inference_geometry='settings' "
-                                 "or choose 'checkpoint' to replay the saved geometry.")
             print('[geometry] 跨采样方式推理仅作对照，建议用相同采样模式重新训练。', flush=True)
             if config.get('use_coordinate_prior'):
-                raise ValueError('Checkpoint coordinate prior is incompatible with a change between '
-                                 'phase and tiles. Fine-tune in the target mode first.')
+                phase = settings if old_tiles else config
+                if phase.get('expected_hw') is not None or phase.get('center_crop_hw') is not None:
+                    raise ValueError("A coordinate prior can transfer only with an uncropped, unscaled phase "
+                                     "frame. Use expected_hw=None and center_crop_hw=None for full sensor "
+                                     "phase, replay inference_geometry='checkpoint', or fine-tune first.")
+                # A whole unscaled phase plane has the same normalized y,x as tiles.
+                config['phase_require_full_sensor'] = old_tiles
         for key in ('spatial_mode', 'expected_hw', 'resize_before_inference_crop',
                     'center_crop_hw', 'tile_hw', 'overlap_hw'):
             if key in settings:
@@ -155,17 +162,29 @@ def resolve_inference_geometry(net, config, settings):
         if tiled(config):
             config['phase_mask_mode'] = 'fixed'
         elif config['phase_mask_mode'] == 'learned':
-            for key in ('phase_grid_xy', 'phase_mask_seed', 'mask_tile_hw'):
-                if config[key] != settings[key]:
-                    raise ValueError(f'{key} cannot change for a learned phase mask')
+            if source == 'settings':
+                for key in ('phase_mask_mode', 'phase_grid_xy', 'phase_mask_seed', 'mask_tile_hw'):
+                    if config[key] != settings[key]:
+                        raise ValueError(f'{key} cannot change for a learned phase mask')
         else:
+            mode = settings['phase_mask_mode']
+            if mode not in ('fixed', 'regular'):
+                raise ValueError('phase_mask_mode=learned requires a trained learned-mask checkpoint')
             grid = settings['phase_grid_xy']
-            if (len(grid) != 2 or any(type(n) is not int or n <= 0 for n in grid)
-                    or type(settings['phase_mask_seed']) is not int or settings['phase_mask_seed'] < 0):
+            phase_plan((1, 1), grid)
+            if type(settings['phase_mask_seed']) is not int or settings['phase_mask_seed'] < 0:
                 raise ValueError('Check phase_grid_xy and phase_mask_seed for fixed phase inference')
+            if not old_tiles and (config.get('phase_grid_xy') != grid or config['phase_mask_mode'] != mode
+                                  or config.get('phase_mask_seed') != settings['phase_mask_seed']):
+                print("[geometry] phase 采样配置与权重不同。复现训练配置请设 inference_geometry='checkpoint'。",
+                      flush=True)
             net.grid_xy = tuple(grid)
             net.mask_seed = settings['phase_mask_seed']
-            config.update(phase_grid_xy=list(grid), phase_mask_seed=net.mask_seed)
+            net.mask_mode = mode
+            config.update(phase_grid_xy=list(grid), phase_mask_seed=net.mask_seed, phase_mask_mode=mode)
+        if not tiled(config):
+            config['phase_refine_rows'] = settings.get('phase_refine_rows', 0)
+            net.phase_refine_rows = config['phase_refine_rows']
     config['inference_geometry'] = 'settings' if current else 'checkpoint'
     validate_spatial(config)
     layout = (f"tile_hw={config['tile_hw']} overlap_hw={config['overlap_hw']}" if tiled(config)
@@ -181,8 +200,9 @@ def inference_model(settings, report_path):
         net, config = load_checkpoint(path, settings['device'], strict=strict, report_path=report_path)
         # Sensor calibration belongs to the current acquisition, independent of model weights.
         for key in ('real_camera_profile', 'real_origin_xy', 'real_black_dn', 'real_dn_per_unit',
-                    'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile'):
+                    'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile', 'real_dir', 'real_image_extensions'):
             config[key] = settings.get(key, SETTINGS[key])
+        config.update(inference_options(settings))
         if settings.get('inference_geometry') == 'settings' or settings.get('sim_origin_xy') is not None:
             config['sim_origin_xy'] = settings.get('sim_origin_xy')
         resolve_inference_geometry(net, config, settings)
@@ -198,5 +218,4 @@ def inference_model(settings, report_path):
 if __name__ == '__main__':
     folder = Path(SETTINGS['output']) / 'real' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     net, config, _ = inference_model(SETTINGS, folder / 'weight_load.json')
-    config.update(real_image_extensions=SETTINGS['real_image_extensions'], real_dir=SETTINGS['real_dir'], **inference_options(SETTINGS))
     run_real(net, config, folder, SETTINGS['device'])
