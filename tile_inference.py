@@ -4,6 +4,8 @@ import math
 from numbers import Integral
 
 import torch
+from global_depth import area_reduce, fuse_depth, global_hw
+from tile_consistency import TileConsistency
 
 
 def _pair(value, name, minimum):
@@ -64,7 +66,7 @@ def _axis_weights(starts, width, device):
 
 
 @torch.no_grad()
-def tiled_predict(net, frame, c, sensor_origin_yx, sensor_hw):
+def tiled_predict(net, frame, c, sensor_origin_yx, sensor_hw, *, diagnostics=None):
     """Stream native tiles into an output at the input resolution, on the same device."""
     if frame.ndim != 2 or not frame.is_floating_point():
         raise ValueError('frame must be a floating-point [H,W] measurement')
@@ -81,16 +83,26 @@ def tiled_predict(net, frame, c, sensor_origin_yx, sensor_hw):
     wy = _axis_weights(ys, th, frame.device)
     wx = _axis_weights(xs, tw, frame.device)
     output = frame.new_zeros(frame.shape, dtype=torch.float32)
+    coarse = None
+    if c.get('use_global_depth') and c['global_blend'] > 0:
+        overview = area_reduce(frame, global_hw(frame.shape, c['global_max_side']))
+        coarse = net.forward_global(overview, frame.shape, origin, sensor)
+    tracker = TileConsistency(plan) if diagnostics is not None else None
     windows = product(range(len(ys)), range(len(xs)))
     while indices := list(islice(windows, batch)):
         regions = [(slice(ys[i], ys[i]+th), slice(xs[j], xs[j]+tw)) for i, j in indices]
         origins = [(origin[0]+ys[i], origin[1]+xs[j]) for i, j in indices]
         parts = torch.stack([frame[roi] for roi in regions])
-        depth = net.forward_tiles(parts, origins, sensor)
-        if depth.shape != parts.shape:
-            raise ValueError(f'forward_tiles output {tuple(depth.shape)} must match input {tuple(parts.shape)}')
-        for (i, j), roi, value in zip(indices, regions, depth):
+        local = net.forward_tiles(parts, origins, sensor)
+        if local.shape != parts.shape:
+            raise ValueError(f'forward_tiles output {tuple(local.shape)} must match input {tuple(parts.shape)}')
+        depth = local if coarse is None else fuse_depth(local, coarse, frame.shape, origin, origins, c)
+        for (i, j), roi, initial, value in zip(indices, regions, local, depth):
+            if tracker is not None:
+                tracker.update(i, j, initial, value)
             output[roi].addcmul_(value.float(), wy[i][:, None] * wx[j][None, :])
     if not torch.isfinite(output).all():
         raise FloatingPointError('Nonfinite depth in tile reconstruction')
+    if tracker is not None:
+        diagnostics['tile_consistency'] = tracker.result()
     return output

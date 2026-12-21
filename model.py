@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from torch.nn import functional as F
 
 from data import model_input
+from global_depth import sensor_coordinates
 from settings import tiled
 from sampling import LEARNED_RULE, LearnedMask, fixed_coords, restore
 
@@ -292,6 +293,15 @@ class DepthModel(nn.Module):
                 depth = self.predict_parts(y, pos, hw)
             preds.append(depth)
         return torch.cat(preds)
+
+    def forward_global(self, overview, frame_hw, origin_yx, sensor_hw):
+        """Run the same DA once on the complete ROI, without the native-pitch refiner."""
+        coords = None
+        if self.coord_embed is not None:
+            coords = sensor_coordinates(overview.shape, frame_hw, origin_yx, overview.device)
+        if self.checkpoint_activations and self.training and torch.is_grad_enabled():
+            return checkpoint(self.predict_parts, overview[None], coords, sensor_hw, use_reentrant=False)[0]
+        return self.predict_parts(overview[None], coords, sensor_hw)[0]
 
     def forward_tiles(self, parts, origins_yx, sensor_hw):
         """One batch of contiguous windows. Coordinates refer to physical sensor pixels."""

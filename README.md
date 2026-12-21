@@ -2,6 +2,88 @@
 
 输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。新训练默认使用全视场连续裁块、传感器绝对坐标和重叠窗口一致性监督。
 
+## 实拍过亮与分块偏差的排查
+
+建议先固定同一份训练权重和同一批场景，比较实拍强度，再单独打开全图约束。以下设置均可在 Python 文件中修改并直接运行。更新旧项目时请一并下载 [global_depth.py](global_depth.py) 与 [tile_consistency.py](tile_consistency.py)。
+
+### 1. 对比仿真和实拍的测量值
+
+直接运行 [compare_measurements.py](compare_measurements.py)。只需改脚本顶部 `COMPARE` 中的路径，默认沿用 [settings.py](settings.py)。不需要权重、GPU、深度真值或同名配对。建议先取 20 张，核实处理方式后用 `None` 统计全部。
+
+```python
+sim_dir=r'D:\simulation\linear',
+real_dir=r'D:\camera\scenes',
+sim_camera_profile='',
+real_camera_profile=r'D:\camera\calibration\camera_profile.json',
+max_files_per_group=20,
+```
+
+- 输入线性 float32 仿真时 `sim_camera_profile` 留空。若改用带 DN 标签的 `camera_uint16`，填生成这些图时使用的同一份 JSON，文件校验值须一致。请勿修改原标定文件。
+- 实拍目录只放场景原始灰度 TIFF。给定实拍 JSON 后，常规未标记 uint16 会同时报告原始读取 `real_legacy` 和标定读取 `real_profile`。没有 JSON 时可以留空，同时填 `real_black_dn` 和 `real_dn_per_unit` 进行手动对照。若使用 JSON，两个手动参数都设为 `None`。
+- 各组都走重建读取路径，保留相同 ROI 和坏点处理，在 DA 三通道标准化前统计。不会逐图或逐窗归一化。带有 DN 标签的文件不能按 legacy 读取。
+
+在 `output/measurement_comparison/时间戳/` 查看 `per_file.csv`、`summary.json`、`distributions.png`。每张图给出均值、标准差、极值、P1/P5/P50/P95/P99、中心与边缘均值等。汇总对各帧的同一指标取中位数。所有 fraction 取值为 0 到 1。
+
+| 字段 | 含义 |
+|---|---|
+| `all` / `usable` | 全部网络输入像素 / 读取器判定有效的像素。legacy 只排除非有限值，不知道物理坏点 |
+| `raw_saturated_fraction` | 完整实拍原文件中达到相机白电平的像素比例 |
+| `ge_one_fraction` / `negative_fraction` | 处理后 ROI 中达到或超过 1 / 小于 0 的比例。PNG 会截断显示，网络保留这些值 |
+| `edge_minus_center` | ROI 四侧各 10% 边缘均值减中心宽高各 40% 区域均值。受场景本身影响 |
+| `usable_p95_ratio_to_sim` | 实拍有效像素 P95 的帧间中位数除以仿真对应量 |
+
+若原始饱和率低而标定后的 `ge_one_fraction` 明显偏高，检查 `real_detector.gain_source`、增益和经验平场。`provisional` 表示绝对比例尚未标定。`trial_dn_per_unit_unpaired` 等于当前比例乘以 P95 比，仅适合亮度、曝光和内容相近场景的试验，不会回写设置。暗场和近距离白纸无法独立确定绝对比例。正式标定请用亮度尺度已知、配准的仿真与实拍对，并用独立场景复核。
+
+### 2. 旧权重先做全图约束对照
+
+在 `settings.py` 指定下列选项。先用 `False`，再改成 `True`，分别运行 `reconstruct_real.py` 和 `evaluate.py`。实拍输出按时间保存。独立仿真评测会写入 `output/evaluation`，两次运行应给不同的 `output`。全图分支与原分块共用同一套 DA 参数，可直接读旧的 tiles 权重。旧权重没有学过全图尺度，建议先用小幅校正进行对照。
+
+```python
+inference_checkpoint=r'D:\runs\checkpoints\epoch_060.pt',
+inference_geometry='checkpoint',
+inference_global_depth=True,
+global_max_side=672,
+global_blend=.25,
+global_grid_hw=[1, 1],
+report_tile_consistency=True,
+```
+
+`inference_global_depth=None` 复现检查点里的全图设置，旧检查点默认关闭。`True` 使用当前全图参数，`False` 关闭全图校正。该覆盖只用于独立测试和实拍。训练中的验证、预览与实拍始终使用训练配置。只支持 `depth_backend='da'` 和 `spatial_mode='tiles'`。
+
+实拍结果中的 `tile_consistency.json` 和仿真 `metrics.json` 的 `per_image[].tile_consistency` 按左右、上下与整体比较相邻窗口。统计在余弦拼接前完成，`local` 和 `corrected` 分别是校正前和校正后。关闭时二者相同。单位均为米。
+
+- `overlap_mae_m` 对相邻窗口预测的同位置深度差取绝对值，再对所有重叠像素对取平均。
+- `mean_abs_pair_bias_m` 先在每对窗口内求带符号的平均差，再取绝对值，最后对窗口对等权平均。无重叠时两项都为 `null`。
+
+两项都下降只说明块间更一致。还应核对留出场景的 MAE、3% 准确率、深度边缘，以及实测已知距离的平面。若各块一致但距离整体偏移，先降低 `global_blend` 并检查实拍强度。
+
+### 3. 训练时联合监督全图与原分辨率窗口
+
+默认 `use_global_depth=False` 保留原训练。使用已训练的 tiles 模型微调时，在 `settings.py` 设置下列参数并运行 `train.py`。将 `da_weights` 留空可只读取完整检查点。从官方权重起训则保留官方路径，令 `checkpoint=None`。
+
+```python
+spatial_mode='tiles', depth_backend='da', training_input='raw',
+checkpoint=r'D:\runs\checkpoints\epoch_060.pt',
+da_weights=None, da_weight_priority=False,
+use_global_depth=True, global_max_side=672,
+global_loss_weight=.2, global_blend=.5, global_grid_hw=[2, 3],
+inference_global_depth=None, report_tile_consistency=True,
+```
+
+全图指中心裁剪之后的整幅 ROI。原分辨率窗口保留原始像素间距。全图支路将 3672×5496 测量按比例面积下采样为 449×672，传感器坐标仍对应原图像素中心。两个尺度共享 DA 和坐标嵌入，局部细化器只用于原分辨率窗口。训练每次参数更新都重新预测粗深度。推理每幅图只预测一次粗深度，按窗口采样，不生成额外的全尺寸参考深度张量。
+
+对每个窗口，以 L 表示局部深度，G 表示从全图粗深度按该窗口的传感器坐标双线性采样的参考值。先将 G−L 区域平均到 `global_grid_hw`，再双线性放大得到缓变偏差 D。输出为
+
+$$Z=(1-\alpha)L+\alpha\max(0,L+D).$$
+
+这里的 α 为 `global_blend`。零下限避免过大的背景修正把近物候选值推到负数，不按真值范围截断预测。`[1,1]` 只修正每窗平均偏差，`[2,3]` 允许偏差随空间缓慢变化。设 α 为 0 可以单独验证全图监督。降采样可能削弱双螺旋编码线索，不宜直接用粗预测替代局部深度。
+
+原有 L1、边缘和重叠损失在校正后计算。另加 `global_loss_weight × global_l1`，记录到 `tile_training.jsonl`。令 M 为有效监督掩膜、T 为米制真值、A 为面积降采样、P 为全图粗预测，粗深度损失为
+
+$$L_{global}=\frac{\sum |P\,A(M)-A(MT)|}{\sum A(M)}.$$
+
+无效真值先置零。全图分支输入只含测量与可选的传感器坐标，标签和掩膜仅参与训练监督。两个尺度的梯度都回传至同一套 DA。参数量不变，训练会多一次粗图前向与反向。显存不足时可降低 `global_max_side` 或开启 `checkpoint_da_activations=True`。
+
 ## 如何切换全分辨率 phase
 
 保留默认 `spatial_mode='tiles'` 可继续用连续窗口。要让训练、仿真验证及实拍都使用交错采样，在 [settings.py](settings.py) 中设 `spatial_mode='phase'`。若从旧配置迁移，请同时检查以下选项。

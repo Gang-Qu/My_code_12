@@ -30,10 +30,17 @@ class NativePipeline(unittest.TestCase):
         self.addCleanup(torch.set_num_threads, old)
 
     def test_train_validate_real_and_replay(self):
+        self._run_tiles(False)
+
+    def test_global_train_validate_real_and_replay(self):
+        self._run_tiles(True)
+
+    def _run_tiles(self, use_global):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             c = dict(self.c, output=str(root/'out'), da_weights=str(root/'init.pth'),
-                     train_eval_every=1, lr_scheduler='plateau')
+                     train_eval_every=1, lr_scheduler='plateau',
+                     use_global_depth=use_global, global_max_side=50, report_tile_consistency=True)
             rng = np.random.default_rng(133)
             for key in ('train', 'val'):
                 for suffix in ('_y', '_depth'):
@@ -66,8 +73,12 @@ class NativePipeline(unittest.TestCase):
             self.assertEqual(sum(b['valid_pixels'] for b in metrics['depth_bins']), a.size-1)
             train_row = json.loads((run/'tile_training.jsonl').read_text())
             self.assertEqual((train_row['updates'], train_row['windows'], train_row['overlapping_pairs']), (2, 4, 2))
+            self.assertEqual('global_l1' in train_row, use_global)
+            if use_global:
+                self.assertGreater(train_row['global_l1'], 0.)
             self.assertAlmostEqual(train_row['loss'], train_row['depth_l1'] + .1 * train_row['depth_edge']
-                                   + .05 * train_row['overlap_l1'], places=5)
+                                   + .05 * train_row['overlap_l1']
+                                   + c['global_loss_weight'] * train_row.get('global_l1', 0), places=5)
             self.assertGreater(train_row['overlap_l1'], 0.)
             timing = [json.loads(line) for line in (run/'train_timing.jsonl').read_text().splitlines()]
             for batch in timing:
@@ -85,13 +96,19 @@ class NativePipeline(unittest.TestCase):
                 pred = f['depth_m']
             self.assertEqual(pred.shape, a.shape)
             np.testing.assert_array_equal(pred, tifffile.imread(run/'real/epoch001/0000_a_depth_m.tiff'))
+            real = json.loads((run/'real/epoch001/tile_consistency.json').read_text())
+            test_stats = json.loads((test/'metrics.json').read_text())['per_image'][0]['tile_consistency']
+            self.assertEqual(real['global_depth']['use_global_depth'], use_global)
+            self.assertEqual(real['per_image'][0]['all'], test_stats['all'])
+            self.assertEqual(test_stats['all']['pairs'], 12)
             replay = dict(c, inference_checkpoint=str(run/'checkpoints/epoch_001.pt'))
             train_replay = standalone(dict(replay, standalone_eval_split='train', val_y='unused'))
             for key in ('mae_m', 'delta1', 'accuracy_3pct', 'detail', 'depth_bins'):
                 self.assertEqual(train_replay[key], metrics[key])
             self.assertTrue((root/'out/evaluation_train/metrics.json').exists())
             self.assertFalse(list((root/'out/evaluation_train').glob('*.npz')))
-            net, cfg, _ = inference_model(replay, root/'weights.json')
+            net, cfg, _ = inference_model(dict(replay, use_global_depth=not use_global), root/'weights.json')
+            self.assertEqual(cfg['use_global_depth'], use_global)
             self.assertGreater(net.coord_embed.weight.abs().max().item(), 0)
             np.testing.assert_array_equal(reconstruct(net, a, cfg, 'cpu', meta=geom), pred)
             self.assertEqual(net.weight_load['loaded_numel'], net.weight_load['total_numel'])

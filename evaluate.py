@@ -58,6 +58,8 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
             pred = reconstruct(net, y, c, device)
         inferred = perf_counter()
         rows.append(dict(source=image.name, **stats.update(pred[None], gt[None], valid[None])))
+        if 'tile_consistency' in meta:
+            rows[-1]['tile_consistency'] = meta['tile_consistency']
         if 'pixel_counts' in meta:
             rows[-1]['pixel_counts'] = meta['pixel_counts']
         scored = perf_counter()

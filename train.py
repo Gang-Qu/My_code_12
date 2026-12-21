@@ -13,6 +13,7 @@ import torch
 
 from data import TIFF_EXT, configured_extensions, paired_files, read_pair, keep_training_frame, train_depth_threshold
 from evaluate import evaluate, evaluate_frames
+from global_depth import coarse_loss, fuse_depth, training_overview
 from lr_schedule import make_scheduler, update_scheduler
 from depth_audit import audit_pair, write_audit
 from metrics import loss_terms, make_amp
@@ -222,7 +223,7 @@ def training_frames(rows, order, c, raw, filter_frame, threshold):
 
 
 def optimization_batches(frames, c, epoch):
-    """Decode a frame once. Only transfer the current crops to the training device."""
+    """Decode once and transfer only the sampled crops plus an optional small overview."""
     for idx, frame, wait in frames:
         if frame is None or not tiled(c):
             yield idx, frame, wait
@@ -231,11 +232,14 @@ def optimization_batches(frames, c, epoch):
         y, gt, valid, meta = frame
         oy, ox = meta['sensor_origin_yx']
         h, w = c['tile_hw']
+        overview = training_overview(y, gt, valid, c['global_max_side']) if c.get('use_global_depth') else None
         for origins in training_windows(valid, c, epoch, idx):
             regions = [np.s_[r:r+h, x:x+w] for r, x in origins]
             crops = tuple(np.stack([array[region] for region in regions]) for array in (y, gt, valid))
             # Keep a CPU reference only. Never transfer the full frame for backprop.
             info = dict(meta, source_frame=frame, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
+            if overview is not None:
+                info['overview'] = overview
             yield idx, (*crops, info), wait + (perf_counter() - start)
             wait = 0.
             start = perf_counter()
@@ -343,6 +347,9 @@ def train(c):
               f"batch_size={c['batch_size']} updates/frame={batches_per_frame} "
               f"overlap_loss_weight={c.get('overlap_loss_weight', .05)} sensor_xy={c['use_coordinate_prior']} "
               f"center_crop_hw={c['center_crop_hw']}", flush=True)
+        if c.get('use_global_depth'):
+            print(f"[global] shared DA, max_side={c['global_max_side']} grid={c['global_grid_hw']} "
+                  f"blend={c['global_blend']} global_loss_weight={c['global_loss_weight']}", flush=True)
     export_every = c.get('test_export_every', 1)
     if type(export_every) is not int or export_every < 1:
         raise ValueError('test_export_every must be a positive integer')
@@ -413,6 +420,8 @@ def train(c):
             if raw_input:
                 meta = frame[3]
                 hw = tuple(y.shape[-2:])
+                if c.get('use_global_depth'):
+                    overview, mass, coverage = (t.to(device) for t in meta['overview'])
             else:
                 hw = tuple(rows[idx]['hw'])
                 coords = torch.from_numpy(frame[3]).to(device)
@@ -435,6 +444,10 @@ def train(c):
                 if native:
                     starts = meta['window_origins_yx']
                     pred = net.forward_tiles(y, starts, meta['sensor_hw'])
+                    if c.get('use_global_depth'):
+                        origin = meta['sensor_origin_yx']
+                        coarse = net.forward_global(overview, meta['hw'], origin, meta['sensor_hw'])
+                        pred = fuse_depth(pred, coarse, meta['hw'], origin, starts, c)
                 elif sample_online:
                     pred = net.forward_frame(y, c['batch_size'])
                 else:
@@ -443,6 +456,9 @@ def train(c):
                 timer.mark('forward')
             if native:
                 terms = loss_terms(pred, gt, valid, c)
+                if c.get('use_global_depth'):
+                    terms['global_l1'] = coarse_loss(coarse, mass, coverage)
+                    terms['loss'] = terms['loss'] + c['global_loss_weight'] * terms['global_l1']
                 tile_count += len(starts)
                 valid_visits += int(np.count_nonzero(frame[2]))
                 total_visits += frame[2].size
@@ -492,6 +508,8 @@ def train(c):
                     record.pop('phase_mask_mode')
                     record.update(spatial_mode='tiles', sensor_hw=meta['sensor_hw'],
                                   window_origins_yx=starts, frame_hw=meta['hw'])
+                    if c.get('use_global_depth'):
+                        record.update(global_hw=list(overview.shape), global_passes=1)
                 record[f'checkpoint_{net.backend}_activations'] = net.checkpoint_activations
                 if net.backend == 'da':
                     record.update(encoder=c['encoder'], da_chunks=chunks,

@@ -12,6 +12,13 @@ SETTINGS = dict(
     train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
     tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
     overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
+    use_global_depth=False,  # DA + tiles 训练时启用共享权重的全图粗深度约束
+    global_max_side=672,  # 全图分支长边上限，按比例缩小，不改变原始窗口
+    global_loss_weight=.2,  # 全图粗深度的有效面积加权 L1，单位 m
+    global_blend=.5,  # 0 仅增加全图监督，1 完整采用低频偏差校正
+    global_grid_hw=[2, 3],  # 每窗估计的偏差网格，[1,1] 仅校正一个常量偏移
+    inference_global_depth=None,  # 独立推理 None 复现权重，True 用上述参数，False 关全图分支
+    report_tile_consistency=True,  # 输出验证/实拍窗口的同位置深度分歧，单位 m
     sensor_hw=None, sim_origin_xy=None,  # 默认读 TIFF 元数据，手填原点按一基 x,y
     inference_geometry='auto',  # 重放原采样可选 'checkpoint'，强制当前配置可选 'settings'
     expected_hw=None,  # tiles 保留像素间距，phase 可设 [H,W] 缩放
@@ -79,6 +86,8 @@ def tiled(c):
 
 
 def validate_spatial(c, *, training=False):
+    from global_depth import validate_global
+    validate_global(c, training=training)
     if not tiled(c):
         from sampling import phase_plan
         phase_plan((1, 1), c.get('phase_grid_xy', [4, 2]))

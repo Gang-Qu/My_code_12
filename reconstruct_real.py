@@ -48,7 +48,8 @@ def reconstruct(net, y, c, device, return_coords=False, *, meta=None):
                 raise ValueError('Pass meta with sensor_origin_yx and sensor_hw for cropped measurements')
             origin = (0, 0) if meta is None else meta['sensor_origin_yx']
             sensor = y.shape if meta is None else meta['sensor_hw']
-            return tiled_predict(net, image, c, origin, sensor).cpu().numpy()
+            report = meta if c.get('report_tile_consistency') else None
+            return tiled_predict(net, image, c, origin, sensor, diagnostics=report).cpu().numpy()
         result = net.forward_frame(image, chunk, return_coords=return_coords)
     z = result[0] if return_coords else result
     if not z.isfinite().all():
@@ -71,6 +72,7 @@ def geometry(y, c, meta=None):
     if tiled(c):
         return {**(meta or {}), 'hw': list(y.shape), 'rule': sampling_rule(c),
                 'tile_plan': tile_plan(y.shape, c),
+                'global_depth': global_options(c),
                 'coordinate_origin': 'sensor top-left, zero-based y,x. Window starts relative to ROI.'}
     grid = c.get('phase_grid_xy', [4, 2])
     return {'hw': list(y.shape), **(meta or {}),
@@ -83,6 +85,7 @@ def run_real(net, c, folder, device):
     validate_spatial(c)
     net.eval()
     extensions = configured_extensions(c, 'real_image_extensions')
+    reports = []
     for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
         start = perf_counter()
         sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
@@ -106,9 +109,38 @@ def run_real(net, c, folder, device):
         z = reconstruct(net, y, c, device, meta=meta) if tiled(c) else reconstruct(net, y, c, device)
         inferred = perf_counter()
         save_result(folder, f'{i:04d}_{image.stem}', y, z, geometry(y, c, meta), c, measurement_valid=valid)
+        if 'tile_consistency' in meta:
+            reports.append(dict(file=image.name, **meta['tile_consistency']))
         if c.get('profile_reconstruction'):
             print(f'{image.name} {y.shape}: read/crop={ready-start:.3f}s '
                   f'reconstruct={inferred-ready:.3f}s export={perf_counter()-inferred:.3f}s', flush=True)
+    if reports:
+        data = dict(global_depth=global_options(c), tile_hw=c['tile_hw'], overlap_hw=c['overlap_hw'],
+                    per_image=reports)
+        (Path(folder)/'tile_consistency.json').write_text(
+            json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf8')
+
+
+def global_options(c):
+    return {k: c.get(k, SETTINGS[k]) for k in (
+        'use_global_depth', 'global_max_side', 'global_grid_hw', 'global_blend', 'global_loss_weight')}
+
+
+def resolve_global(config, settings):
+    """Old checkpoints stay local by default. Explicit A/B tests require no extra weights."""
+    override = settings.get('inference_global_depth')
+    if override is not None and type(override) is not bool:
+        raise ValueError('inference_global_depth must be None, True or False')
+    if override is True:
+        config.update(global_options(settings))
+    if override is not None:
+        config['use_global_depth'] = override
+    config['inference_global_depth'] = override
+    config['report_tile_consistency'] = settings.get('report_tile_consistency', False)
+    if tiled(config):
+        print(f"[global] enabled={config.get('use_global_depth', False)} "
+              f"source={'checkpoint/config' if override is None else 'override'} "
+              f"report_tile_consistency={config['report_tile_consistency']}", flush=True)
 
 
 def load_checkpoint(path, device, *, strict=True, report_path=None):
@@ -186,6 +218,7 @@ def resolve_inference_geometry(net, config, settings):
             config['phase_refine_rows'] = settings.get('phase_refine_rows', 0)
             net.phase_refine_rows = config['phase_refine_rows']
     config['inference_geometry'] = 'settings' if current else 'checkpoint'
+    resolve_global(config, settings)
     validate_spatial(config)
     layout = (f"tile_hw={config['tile_hw']} overlap_hw={config['overlap_hw']}" if tiled(config)
               else f"phase_grid_xy={config.get('phase_grid_xy', [4, 2])}")
@@ -208,6 +241,7 @@ def inference_model(settings, report_path):
         resolve_inference_geometry(net, config, settings)
         return net, config, Path(path).stem
     config = dict(settings, checkpoint=None, strict_weight_load=strict)
+    resolve_global(config, settings)
     validate_spatial(config)
     net = DepthModel(config).to(config['device']).eval()
     report_path.parent.mkdir(parents=True, exist_ok=True)
