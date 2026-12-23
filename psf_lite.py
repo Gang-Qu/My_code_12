@@ -1,4 +1,6 @@
 """Single-channel metric depth from native-pitch coded measurements."""
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -81,13 +83,25 @@ class Decoder(nn.Module):
 
 class PSFLite(nn.Module):
     """No DA or detector weights. Coordinates, if used, are supplied per 2×2 cell."""
-    def __init__(self, width=16):
+    def __init__(self, width=16, contrast_gain=0.):
         super().__init__()
         if type(width) is not int or width < 4:
             raise ValueError('psf_lite_width must be an integer >= 4')
+        if (type(contrast_gain) not in (int, float) or not math.isfinite(contrast_gain)
+                or contrast_gain < 0):
+            raise ValueError('psf_lite_contrast_gain must be finite and nonnegative')
+        self.contrast_gain = contrast_gain
         self.encoder = Encoder(width)
         self.decoder = Decoder(width)
 
+    def encoder_input(self, y):
+        if not self.contrast_gain:
+            return y
+        # Two separable passes implement a 15x15 box. No zero border in the mean.
+        local = F.avg_pool2d(y, (1, 15), 1, (0, 7), count_include_pad=False)
+        local = F.avg_pool2d(local, (15, 1), 1, (7, 0), count_include_pad=False)
+        return y + self.contrast_gain * (y - local)
+
     def forward(self, measurement, position=None):
         y = measurement.unsqueeze(1)
-        return self.decoder(y, self.encoder(y, position))
+        return self.decoder(y, self.encoder(self.encoder_input(y), position))

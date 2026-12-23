@@ -10,7 +10,8 @@ import torch
 from model import DepthModel
 from reconstruct_real import inference_model, reconstruct
 from settings import SETTINGS, validate_spatial
-from train import optimizer_for, train
+from train import optimizer_for, train, tile_spread, update_weights, show_progress
+from metrics import make_amp
 
 
 class LiteTests(unittest.TestCase):
@@ -71,6 +72,98 @@ class LiteTests(unittest.TestCase):
             torch.save(dict(model={}, config=dict(depth_backend='da')), f)
             with self.assertRaisesRegex(ValueError, 'psf_lite checkpoint'):
                 DepthModel(dict(self.c, checkpoint=f))
+
+    def test_contrast_keeps_raw_for_detail_and_legacy_unchanged(self):
+        c = dict(self.c, psf_lite_contrast_gain=4.)
+        net = DepthModel(c)
+        y = torch.rand(2, 43, 57)
+        frames = []
+        net.psf_lite.encoder.register_forward_pre_hook(lambda m, args: frames.append(args[0]))
+        net.psf_lite.decoder.register_forward_pre_hook(lambda m, args: frames.append(args[0]))
+        pred = net.forward_tiles(y, [(0, 0), (0, 30)], [43, 87])
+        pred.mean().backward()
+        mean = torch.nn.functional.avg_pool2d(y[:, None], 15, 1, 7, count_include_pad=False)
+        torch.testing.assert_close(frames[0], y[:, None] + 4*(y[:, None]-mean))
+        torch.testing.assert_close(frames[1], y[:, None], atol=0, rtol=0)
+        constant = torch.ones(1, 1, 1, 7)
+        torch.testing.assert_close(net.psf_lite.encoder_input(constant), constant)
+        old = dict(c)
+        del old['psf_lite_contrast_gain']
+        self.assertIs(DepthModel(old).psf_lite.encoder_input(y), y)
+        with self.assertRaisesRegex(ValueError, 'psf_lite_contrast_gain'):
+            DepthModel(dict(c, psf_lite_contrast_gain=-1))
+
+    def test_valid_spread_and_partial_accumulation(self):
+        gt = torch.tensor([[[1., 3., float('nan')]], [[3., 7., 0.]]])
+        valid = gt > 0
+        pred = torch.tensor([[[2., 2., 100.]], [[4., 4., -90.]]])
+        torch.testing.assert_close(tile_spread(pred, gt, valid), torch.tensor([0., 1.5, -.5]))
+        _, _, scaler = make_amp(self.c, torch.device('cpu'))
+        for target in [2, 4]:
+            net = torch.nn.Linear(1, 1, bias=False)
+            opt = torch.optim.SGD(net.parameters(), lr=.5)
+            orig = net.weight.detach().clone()
+            for x in (.2, .6):
+                (net.weight.sum()*x/target).backward()
+            norm = update_weights(net, opt, scaler, False, 2, target)
+            self.assertAlmostEqual(norm.item(), .4, places=6)
+            torch.testing.assert_close(net.weight, orig-.2)
+
+    def test_first_epoch_scans_have_a_fixed_total(self):
+        import io
+        from unittest.mock import patch
+        stream = io.StringIO()
+        stream.isatty = lambda: True
+        with patch('sys.stdout', stream):
+            show_progress(1, 4, 0, 1300, None, scan=(1, 1300, 1))
+            show_progress(1, 4, 816, 1300, 1.49, scan=(1300, 1300, 484))
+        self.assertIn('step=0 scan=1/1300 skipped=1', stream.getvalue())
+        self.assertIn('step=816 scan=1300/1300 skipped=484', stream.getvalue())
+
+    def test_filter_cache_progress_and_accumulation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = dict(self.c, output=str(root/'out'), epochs=1, dataset_audit=False, tile_read_mode='bands',
+                     min_train_depth_percent=80., train_eval_every=0, train_save_every=0,
+                     profile_tile_steps_per_epoch=2, cache_train_filter=True, tile_accum_steps=2)
+            rng = np.random.default_rng(41)
+            for split in ('train', 'val'):
+                for suffix in ('_y', '_depth'):
+                    p = root/(split+suffix)
+                    p.mkdir()
+                    c[split+suffix] = str(p)
+                for i in range(5 if split == 'train' else 1):
+                    y = rng.random((61, 83), dtype=np.float32)
+                    z = y + 1
+                    if i == 3:
+                        z[:20] = 20.
+                    if i == 4:
+                        z[:] = np.nan
+                    tifffile.imwrite(root/(split+'_y')/f'{i}.tiff', y)
+                    tifffile.imwrite(root/(split+'_depth')/f'{i}.tiff', z)
+            first = train(c)
+            replay = train(c)
+            for run in (first, replay):
+                report = json.loads((run/'train_filter.json').read_text())
+                self.assertEqual((report['candidates'], report['kept'], report['skipped']), (5, 3, 2))
+                self.assertEqual([r['reason'] for r in report['rejected']],
+                                 ['below_min_depth_percent', 'no_valid_pixels'])
+                timing = json.loads((run/'epoch_timing.jsonl').read_text())
+                self.assertEqual(timing['profiled_steps'], 2)
+                self.assertEqual(timing['optimizer_steps'], 2)
+                self.assertEqual(timing['optimizer_skipped'], 0)
+                self.assertEqual(timing['updates'], 3)
+                self.assertEqual(timing['scanned_frames'], 5)
+                self.assertEqual(timing['filter_cache_hit'], run == replay)
+                self.assertEqual(timing['tile_read_batches']['bands'], 3 if run == replay else 0)
+            def weights(run):
+                return torch.load(run/'checkpoints/epoch_001.pt', weights_only=True)['model']
+            for a, b in zip(weights(first).values(), weights(replay).values()):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+            tifffile.imwrite(root/'train_depth'/'4.tiff', np.ones_like(y))
+            changed = json.loads((train(c)/'train_filter.json').read_text())
+            self.assertFalse(changed['reused_cache'])
+            self.assertEqual(changed['kept'], 4)
 
     def test_two_epoch_training_full_frame_replay(self):
         with TemporaryDirectory() as tmp:

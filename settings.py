@@ -43,6 +43,7 @@ SETTINGS = dict(
     depth_scale=1., depth_min=.6, depth_max=9.,
     depth_backend='da',  # 'da'、'yolo' 或 'psf_lite'。小模型从头训练时 checkpoint=None
     psf_lite_width=16, lr_psf_lite=3e-4,  # 小模型编码器、解码器及坐标层独立于 DA 微调学习率
+    psf_lite_contrast_gain=0.,  # 0 保持旧输入。实验组可设 4，局部高频增强仅送入编码器
     checkpoint_psf_lite_activations='auto', freeze_psf_lite=False,
     yolo_size='n',  # 'n' or 's'; only the selected local weight file is opened
     yolo_n_weights='weights/yolo26n-depth.pt', yolo_s_weights='weights/yolo26s-depth.pt',
@@ -62,8 +63,12 @@ SETTINGS = dict(
     inference_precision='float32',  # 'float16' / 'bfloat16' enable CUDA autocast for reconstruction
     fast_reconstruction_export=False,  # uncompressed NPZ and low-compression full-resolution PNG
     profile_train_steps=0,  # e.g. 10: synchronized per-stage times for first N training updates
+    profile_tile_steps_per_epoch=0,  # 设 10 可区分首轮筛图与后续按窗读取的耗时
     train_prefetch=True,  # overlap one CPU frame read with current training step
-    tile_mmap=True,  # 支持的线性浮点 TIFF 在完成整帧筛查后按窗口读取
+    tile_mmap=True,  # TIFF 局部读开关，False 强制整图读取
+    tile_read_mode='bands',  # 'bands' 连续行带读取，'mmap' 使用原来的逐行内存映射
+    cache_train_filter=True,  # 复用相同文件与设置的筛查结果，不缓存图像
+    tile_accum_steps=1,  # 每几批更新一次参数。设 4 且每帧抽 1 批时可累积 4 张不同场景
     profile_reconstruction=False,  # per-frame read, inference, metrics and export wall times
     lr_encoder=1e-6, lr_decoder=5e-6, lr_extra=1e-5, seed=41,
     lr_scheduler='none',  # 'plateau' 按 val_y / val_depth 的整图结果调节，'none' 固定
@@ -110,9 +115,13 @@ def validate_spatial(c, *, training=False):
     if c.get('phase_mask_mode', 'fixed') not in ('fixed', 'regular'):
         raise ValueError("phase_mask_mode='learned' only applies to spatial_mode='phase'")
     if training:
-        for key in ('train_prefetch', 'tile_mmap'):
+        for key in ('train_prefetch', 'tile_mmap', 'cache_train_filter'):
             if key in c and type(c[key]) is not bool:
                 raise ValueError(f'{key} must be True or False')
+        if c.get('tile_read_mode', 'mmap') not in ('mmap', 'bands'):
+            raise ValueError("tile_read_mode must be 'mmap' or 'bands'")
+        if type(c.get('tile_accum_steps', 1)) is not int or c.get('tile_accum_steps', 1) < 1:
+            raise ValueError('tile_accum_steps must be a positive integer')
         if c.get('training_input') != 'raw':
             raise ValueError("spatial_mode='tiles' requires training_input='raw'. "
                              "Use spatial_mode='phase' for prepared mask caches.")

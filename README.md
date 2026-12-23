@@ -2,6 +2,44 @@
 
 输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。新训练默认使用全视场连续裁块、传感器绝对坐标和重叠窗口一致性监督。
 
+## 机械硬盘训练与 PSF-Lite 收敛排查
+
+更新时同步下载 [train.py](train.py)、[train_filter.py](train_filter.py)、[tile_input.py](tile_input.py)、[model.py](model.py)、[psf_lite.py](psf_lite.py) 和 [settings.py](settings.py)，保留自己的路径。以下选项都放在 Python 文件中。旧版 `epoch_003.pt` 可原样评估。
+
+### 先判断瓶颈
+
+1. 运行 [benchmark_tile_io.py](benchmark_tile_io.py)。它用训练路径抽查 6 组通过筛选的文件，轮换三种方式首读的顺序，核对坐标、测量、真值和有效掩膜逐值相同。看 `actual` 和 `first_p50`，后者只统计每张最先执行的方法，仍受操作系统缓存影响。可把脚本顶部的 `SAMPLE_PAIRS` 和 `MAX_ATTEMPTS` 调大。
+2. 运行 [benchmark_depth.py](benchmark_depth.py) 看显卡上同尺寸合成训练步的中位时间。此项排除取图、预览、评估。比较时保持 `tile_hw`、宽度和 AMP 设置相同。
+3. 真实训练设置 `profile_tile_steps_per_epoch=10`，检查第二轮 `train_timing.jsonl` 中第 2 至 10 批。首批通常有整帧预览。若怀疑后台线程和主线程互相影响，可临时设 `train_prefetch=False` 对照。同步计时本身有开销，完成后恢复 0。
+
+若一轮 816 批、`training=3369` 秒、`tile_prepare=3135` 秒、`read_wait=80` 秒，每批分别约 4.13、3.84 和 0.098 秒。旧版有三个容易混淆的地方。
+
+- `mapped_updates=816` 说明旧版训练走了内存映射。对宽 5496 的 float32 图，读取一列窄窗口，相邻两行起点相差 21984 字节，机械盘遇到冷页时可能非常慢。这个间距不等于磁头每行必然寻道一次。
+- 若开了预取，取块在后台进行，`read_wait` 只统计主线程等下一批就绪的时间。不能从 3369 秒直接减掉 3135 秒来估计 GPU 耗时。若预取关闭，取块和打开文件都占用主线程，此例合计约 3215 秒。新版 `input_blocked_s` 按实际开关记录显式输入耗时。
+- `training` 不含整图预览、权重保存、验证和训练集回测。查看 `epoch_timing.jsonl` 的 `total_s`、`seconds` 和 `train_prefetch`。以该轮日志为准。
+
+| 配置 | 适用情形 |
+|---|---|
+| `tile_mmap=True, tile_read_mode='bands'` | 新默认。按缺失行的连续区间批量读取测量和标签，复用重叠行。全幅 3672×5496、每帧两窗、掩膜充足时，一对水平窗口通常合计 2 次读取约 24.66 MiB，竖直满步长通常 4 次约 43.44 MiB |
+| `tile_mmap=True, tile_read_mode='mmap'` | 原映射路径。SSD 或已在内存中的数据可能更快 |
+| `tile_mmap=False` | 强制整帧。适合对照。压缩文件、相机 DN 校正、全图监督等需要额外处理的输入会自动整读 |
+
+新版本保留 `mapped_updates` 统计局部读取批数，准确模式见 `tile_read_batches`。行带的 `bands_bytes`、`bands_read_calls` 只统计应用请求的像素字节和逻辑读取次数，不含文件头、整图预览和系统预读。每轮仍按原规则打乱场景、变化窗口。
+
+### 为什么 1300 张最后只有 816 步
+
+`dataset_audit=False` 关闭详细审查，仍会筛除不合格帧。默认要求所选 ROI 真值中至少 80% 的像素有限、为正且落在闭区间 [0.6, 9] 米，同时至少有一个有效监督像素。预训练或更换后端不影响筛选。第一轮显示 `scan=已扫描/候选总数`、`skipped` 和实际训练 `step`。原图 tiles 模式下查看运行目录的 `train_filter.json`，可以逐张检查低于范围、高于范围、无效值等计数。开启完整审查时看 `depth_range_audit.json`。
+
+`cache_train_filter=True` 仅在原图 tiles、关闭详细审查且无相机配置的训练中复用 `output/.train_filter` 下的筛选摘要。第一次仍整读。相同输出根目录下再次启动时，文件路径、大小、修改时间、状态变更或创建时间以及筛选参数都匹配才复用。不保存图像或裁剪结果。若替换数据且手动保留了文件元信息，可设 False 强制重查。若希望保留部分越界的训练图，先检查跳过原因。`min_train_depth_percent` 同时影响测试集，不宜在比较模型时改变它。
+
+### 验证深度是否趋于常数
+
+- 启动行 `[model]` 指明实际模型、设备、可训练和总参数量及每组学习率。默认小模型应为 `backend=psf_lite class=PSFLite trainable=349,314/349,314`。其专用学习率为 `lr_psf_lite`。训练用 `checkpoint` 只加载权重，会重新初始化 AdamW、调度器、梯度缩放器及采样轮次。复核原第三轮 0.796 m 时请把同一权重设给 `inference_checkpoint` 并直接运行 `evaluate.py`，保持验证路径和筛选、裁剪条件不变。
+- `tile_training.jsonl` 中的 `loss` 是训练过程中窗口批次的总损失均值。测试 MAE 用轮末权重、整图重建和所有有效像素计算。先对比训练 `depth_l1`、`mean_tile_pred_std_m`、`mean_tile_gt_std_m` 和 `mean_tile_bias_m`。标准差只对每个窗口内部有效像素计算，然后对窗口和批次平均。若真值有起伏而预测长期接近常数，检查输入是否保留了散斑对比度。若两者都接近零，先查采样内容。检查 `grad_clipped_fraction`、`nonfinite_grad_norms` 和 `optimizer_skipped` 是否异常。
+- 小模型新增可选项 `psf_lite_contrast_gain`，默认 0 与旧版一致。先独立试 4。编码器读入 `y + g × (y − mean15(y))`，15×15 局部均值按真实邻域计数。细节解码器继续读原始测量。保留直流分量，避免逐块归一化。高频噪声和裁块边缘也可能放大，需同时检查实拍与重叠误差。
+- 直接运行 [check_psf_contrast.py](check_psf_contrast.py) 可复现简化实验。每批更换随机纹理，2 米和 5 米对应不同方向的双点，左右类别随机交换。CPU FP32、360 步，种子 17、41、83，增益 0 的留出窗口 MAE 分别约 1.500、1.500、1.500 米，增益 4 分别约 0.354、0.200、0.240 米。该任务简化了光学模型，无相机噪声，仅说明原网络可能忽略弱方向线索。真实精度要在独立场景上验证。
+- 默认两个窗口来自同一帧。若不同场景间的绝对偏差波动大，可单独试 `tile_accum_steps=4`，每帧一批时跨四帧取平均梯度再做一次裁剪和更新，末组按实际批数归一。默认值 1 保持原行为。816 批对应 204 次更新尝试。日志的 `updates` 保留旧的训练批数口径，实际调用优化器次数看 `optimizer_steps`。增加累积次数后也应按相同优化器更新数比较，避免将更新次数减少误判为收敛变差。
+
 ## 800 张全视场数据如何先测速度
 
 可直接从单通道测量训练 [PSF-Lite](psf_lite.py)。在 [settings.py](settings.py) 的 `SETTINGS` 中修改已有项，保留自己的数据路径。默认后端仍为 DA，切换小模型只需修改 `depth_backend` 并核对以下值。更新旧目录时请同时更新 [tile_input.py](tile_input.py)、[train.py](train.py)、[model.py](model.py) 等本次变更的文件。
@@ -13,8 +51,8 @@ freeze_psf_lite=False, freeze_encoder=False,
 spatial_mode='tiles', training_input='raw',
 tile_hw=[588, 812], overlap_hw=[140, 140], batch_size=2,
 use_coordinate_prior=True, use_global_depth=False, use_refiner=False,
-train_prefetch=True, tile_mmap=True,
-profile_train_steps=10,
+train_prefetch=True, tile_mmap=True, tile_read_mode='bands',
+profile_tile_steps_per_epoch=10,
 ```
 
 运行 `python train.py`。无需下载 DA 或 YOLO 权重。训练时 `checkpoint` 可改为相同宽度的 PSF-Lite 检查点以初始化权重，优化器和轮次重新开始。独立测试和实拍请设置 `inference_checkpoint` 为训练目录下的 `checkpoints/epoch_XXX.pt`，再分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。不允许直接用随机小模型做独立推理。
@@ -43,7 +81,7 @@ profile_train_steps=10,
 |---|---|
 | `epoch_timing.jsonl` | 每轮记录 `total_s` 和互斥的 `seconds.training/preview/checkpoint/validation/train_eval/real/other`。训练含输入等待，预览单列。计时从进入该轮开始，排除启动检查 |
 | `training_host_s` | `read_wait` 为主线程等待，`tile_prepare` 为选窗、读取映射页和组批耗时。预取时后者在工作线程执行，可与 GPU 和等待时间重叠，不能再累加到总耗时 |
-| `mapped_updates` | 实际使用只读映射的更新数。默认第一轮整图筛查，通常从第二轮开始有值。比较不同模型时应对齐轮次 |
+| `mapped_updates` | 实际使用局部读取的批数。无筛查缓存时通常从第二轮开始有值。比较不同模型时应对齐轮次和缓存状态 |
 | `train_timing.jsonl` | `profile_train_steps=10` 同步计时前 10 次更新。查看第 2–10 步的 `forward`、`backward`、`optimizer` 与 `loss`，定位后设回 0 |
 | `preview`、`validation` 或 `train_eval` 过长 | 可分别试 `train_save_every=0`、`inference_batch_size=2`、`test_save_npz=False`、`fast_reconstruction_export=True`、`train_eval_max_frames=16`。最后一项只缩减训练集回测样本。验证仍覆盖所有合格测试帧 |
 

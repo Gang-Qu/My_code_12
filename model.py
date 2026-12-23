@@ -142,6 +142,10 @@ def load_training_weights(net, c):
                 raise ValueError("psf_lite requires a psf_lite checkpoint. Set checkpoint=None to train from scratch.")
             if backend == 'psf_lite' and saved.get('psf_lite_width', 16) != c.get('psf_lite_width', 16):
                 raise ValueError("psf_lite_width differs from checkpoint. Match the width or use checkpoint=None.")
+            if (backend == 'psf_lite' and saved.get('psf_lite_contrast_gain', 0.) !=
+                    c.get('psf_lite_contrast_gain', 0.)):
+                differences.append('psf_lite_contrast_gain')
+                print('[weights] psf_lite_contrast_gain 与检查点不同，训练将使用当前设置。', flush=True)
             if other_backend:
                 differences.append('depth_backend')
             elif backend == 'yolo' and saved.get('yolo_size') != c['yolo_size']:
@@ -230,7 +234,7 @@ class DepthModel(nn.Module):
             self.yolo = _yolo_adapter().build_yolo(c['yolo_size'])
         elif self.backend == 'psf_lite':
             from psf_lite import PSFLite
-            self.psf_lite = PSFLite(c.get('psf_lite_width', 16))
+            self.psf_lite = PSFLite(c.get('psf_lite_width', 16), c.get('psf_lite_contrast_gain', 0.))
         else:
             raise ValueError("depth_backend must be 'da', 'yolo' or 'psf_lite'")
         memory_key = f'checkpoint_{self.backend}_activations'

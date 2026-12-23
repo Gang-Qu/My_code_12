@@ -24,8 +24,9 @@ from prepare_dataset import digest, signature
 from reconstruct_real import reconstruct, run_real, sampling_rule
 from sampling import LEGACY_RULE, RULE, REGULAR_RULE, phase_plan, restore
 from settings import SETTINGS, tiled, validate_spatial
-from tile_input import mapped_training_frame, is_mapped_frame
+from tile_input import mapped_training_frame, is_mapped_frame, tile_read_stats
 from tile_training import training_windows, overlap_loss
+from train_filter import filter_entry, load_train_filter, save_train_filter
 
 
 def optimizer_for(net, c):
@@ -199,6 +200,8 @@ def check_split_overlap(rows, pairs, c, raw, prefiltered):
 def load_training_frame(row, c, raw, filter_frame, threshold):
     if raw:
         frame = read_pair(row['image'], row['depth'], c, training=True)
+        if filter_frame and tiled(c):
+            row['_screen'] = filter_entry(frame[3])
         return None if filter_frame and not keep_training_frame(frame[3], threshold) else frame
     with np.load(Path(c['prepared_dir']) / row['file']) as data:
         valid = data['valid']
@@ -210,7 +213,10 @@ def load_training_frame(row, c, raw, filter_frame, threshold):
 def training_frames(rows, order, c, raw, filter_frame, threshold):
     """Yield in shuffle order, optionally overlapping one CPU read with training."""
     def load(idx):
-        if raw and not filter_frame and c.get('tile_mmap', False):
+        cached = filter_frame and raw and rows[idx].get('_cached_screen', False)
+        if cached and not keep_training_frame(rows[idx]['_screen'], threshold):
+            return None
+        if raw and (not filter_frame or cached) and c.get('tile_mmap', False):
             mapped = mapped_training_frame(rows[idx], c)
             if mapped is not None:
                 return mapped
@@ -244,6 +250,7 @@ def optimization_batches(frames, c, epoch):
         oy, ox = meta['sensor_origin_yx']
         h, w = c['tile_hw']
         overview = training_overview(y, gt, valid, c['global_max_side']) if c.get('use_global_depth') else None
+        last_bytes = last_calls = 0
         for origins in training_windows(valid, c, epoch, idx):
             regions = [np.s_[r:r+h, x:x+w] for r, x in origins]
             crops = tuple(np.stack([array[region] for region in regions]) for array in (y, gt, valid))
@@ -251,7 +258,13 @@ def optimization_batches(frames, c, epoch):
             info = dict(meta, source_frame=frame, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
             if overview is not None:
                 info['overview'] = overview
-            # Mapped TIFF pages are touched here, after opening the file.
+            # Snapshot before prefetch starts the next crop of this same frame.
+            io = tile_read_stats(frame)
+            if io['mode'] == 'bands':
+                size, calls = io['read_bytes'], io['read_calls']
+                io.update(read_bytes=size-last_bytes, read_calls=calls-last_calls)
+                last_bytes, last_calls = size, calls
+            info['tile_io'] = io
             info['tile_prepare_s'] = perf_counter() - start
             yield idx, (*crops, info), wait
             wait = 0.
@@ -369,18 +382,21 @@ class TrainingStepTimer:
         self.start = now
 
 
-def show_progress(epoch, epochs, step, steps, loss, metrics=None):
+def show_progress(epoch, epochs, step, steps, loss, metrics=None, *, scan=None):
     tty = sys.stdout.isatty()
     if not tty and metrics is None:
         return
     width = max(1, shutil.get_terminal_size((100, 24)).columns - 1)
-    left = f'loss={loss:.6f}' if metrics is None else f'mean_loss={loss:.6f}'
+    left = 'screening' if loss is None else (f'loss={loss:.6f}' if metrics is None else f'mean_loss={loss:.6f}')
     if metrics is not None:
         mae, acc = metrics['mae_m'], metrics['accuracy_3pct']
         detail = (f' test_MAE={mae:.4f} acc3%={acc:.1%}' if mae is not None else ' test=n/a')
     else:
         detail = ''
     right = f'epoch={epoch}/{epochs} step={step}/{steps} {100*step/steps:.0f}%'
+    if scan is not None:
+        seen, total, skipped = scan
+        right = f'epoch={epoch}/{epochs} step={step} scan={seen}/{total} skipped={skipped}'
     if len(left + detail + right) + 2 <= width or not tty:
         left += detail
     gap = max(1, width-len(left)-len(right)) if tty else 2
@@ -389,13 +405,41 @@ def show_progress(epoch, epochs, step, steps, loss, metrics=None):
     print(('\r' if tty else '') + line, end='\n' if last or not tty else '', flush=True)
 
 
+@torch.no_grad()
+def tile_spread(pred, gt, valid):
+    """Mean within-window standard deviations and bias. No per-batch GPU scalar read."""
+    count = valid.sum(dim=(1, 2)).clamp_min(1)
+    def moments(z):
+        z = z.detach().float().masked_fill(~valid, 0)
+        mean = z.sum(dim=(1, 2)) / count
+        variance = (z - mean[:, None, None]).square().masked_fill(~valid, 0).sum(dim=(1, 2)) / count
+        return mean, variance.sqrt()
+    pm, ps = moments(pred)
+    gm, gs = moments(gt)
+    return torch.stack((ps.mean(), gs.mean(), (pm-gm).mean()))
+
+
+def update_weights(net, opt, scaler, amp, pending, accum):
+    """Mean gradient over the actual number of microbatches, then clip once."""
+    if pending < accum:
+        for p in net.parameters():
+            if p.grad is not None:
+                p.grad.mul_(accum / pending)
+    scaler.unscale_(opt)
+    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=not amp)
+    scaler.step(opt)
+    scaler.update()
+    return norm.detach()
+
+
 def train(c):
     validate_spatial(c, training=True)
     native = tiled(c)
     batches_per_frame = c.get('train_batches_per_frame', 1) if native else 1
+    accum = c.get('tile_accum_steps', 1) if native else 1
     if native:
         print(f"[tiles] tile_hw={c['tile_hw']} overlap_hw={c['overlap_hw']} "
-              f"batch_size={c['batch_size']} updates/frame={batches_per_frame} "
+              f"batch_size={c['batch_size']} batches/frame={batches_per_frame} accum={accum} "
               f"overlap_loss_weight={c.get('overlap_loss_weight', .05)} sensor_xy={c['use_coordinate_prior']} "
               f"center_crop_hw={c['center_crop_hw']}", flush=True)
         if c.get('use_global_depth'):
@@ -415,6 +459,9 @@ def train(c):
     if type(c.get('test_save_npz', True)) is not bool:
         raise ValueError('test_save_npz must be True or False')
     profile_limit = c.get('profile_train_steps', 0)
+    per_epoch_limit = c.get('profile_tile_steps_per_epoch', 0) if native else 0
+    if type(per_epoch_limit) is not int or per_epoch_limit < 0:
+        raise ValueError('profile_tile_steps_per_epoch must be a nonnegative integer')
     if type(profile_limit) is not int or profile_limit < 0:
         raise ValueError('profile_train_steps must be a nonnegative integer')
     profiled = 0
@@ -438,6 +485,11 @@ def train(c):
     if not rows:
         raise ValueError(no_supervision)
     check_split_overlap(rows, pairs, c, raw_input, audit_enabled)
+    screen_path, reused = None, False
+    if native and raw_input and not audit_enabled:
+        screen_path, reused = load_train_filter(rows, c)
+        print(f"[filter] candidates={len(rows)} range=[{c['depth_min']}, {c['depth_max']}] m "
+              f"min={threshold:g}% cache_hit={reused}", flush=True)
     torch.manual_seed(c['seed'])
     device = torch.device(c['device'])
     net = DepthModel(c).to(device)
@@ -449,6 +501,27 @@ def train(c):
               f"不兼容 {len(detail['incompatible'])}。{report['sources'][key]}", flush=True)
     print(f"{net.backend.upper()} 初始化来源：{report[f'final_{net.backend}_source']}，逐项来源见 weight_load.json", flush=True)
     opt = optimizer_for(net, c)
+    # GradScaler can skip an optimizer call even when a batch reached backward.
+    completed_updates = 0
+
+    def count_update(optimizer, args, kwargs):
+        nonlocal completed_updates
+        completed_updates += 1
+
+    opt.register_step_post_hook(count_update)
+    params = sum(p.numel() for p in net.parameters())
+    trainable = sum(p.numel() for p in net.parameters() if p.requires_grad)
+    print(f"[model] backend={net.backend} class={type(getattr(net, net.backend)).__name__} "
+          f"trainable={trainable:,}/{params:,} device={device} "
+          f"lr={[group['lr'] for group in opt.param_groups]}", flush=True)
+    if native:
+        print(f"[data] tile_mmap={c.get('tile_mmap', False)} tile_read_mode={c.get('tile_read_mode', 'mmap')} "
+              f"prefetch={c.get('train_prefetch', False)}", flush=True)
+    if net.backend == 'psf_lite':
+        print(f"[psf_lite] width={c.get('psf_lite_width', 16)} "
+              f"contrast_gain={net.psf_lite.contrast_gain}", flush=True)
+    if c.get('checkpoint'):
+        print('[weights] 仅使用模型权重，AdamW 状态、学习率调度、采样轮次重新开始。', flush=True)
     scheduler = make_scheduler(opt, c)
     amp, dtype, scaler = make_amp(c, device)
     phase_shapes = set()
@@ -458,6 +531,18 @@ def train(c):
         host = dict(read_wait=0., tile_prepare=0.)
         profiled_before = profiled
         mapped_updates = previews = train_eval_frames = 0
+        read_modes = dict(full=0, bands=0, mmap=0)
+        band_bytes = band_calls = 0
+        spread = torch.zeros(3, device=device)
+        pending = attempts = 0
+        before_epoch = completed_updates
+        grad_stats = torch.zeros(3, device=device)
+
+        def finish_update(count):
+            norm = update_weights(net, opt, scaler, amp, count, accum)
+            finite = torch.isfinite(norm)
+            grad_stats.add_(torch.stack((torch.where(finite, norm, 0.), finite & (norm > 1), ~finite)))
+
         train_folder = run/'train'/f'epoch{epoch:03d}'
         net.train()
         empty_indices = set()
@@ -466,15 +551,30 @@ def train(c):
         tile_count = pair_count = valid_visits = total_visits = 0
         order = torch.randperm(len(rows)).tolist()
         check_frame = not audit_enabled and epoch == 1
+        source_count = len(rows)
+        seen = 0
+        last_idx = None
+        last_loss = None
         for idx, frame, read_wait in training_batches(rows, order, c, raw_input, check_frame, threshold, epoch):
             host['read_wait'] += read_wait
+            if idx != last_idx:
+                seen += 1
+                last_idx = idx
             if frame is None:
                 empty_indices.add(idx)
+                if sys.stdout.isatty():
+                    show_progress(epoch, c['epochs'], step, source_count*batches_per_frame,
+                                  None if last_loss is None else last_loss.item(),
+                                  scan=(seen, source_count, len(empty_indices)))
                 continue
-            timer = TrainingStepTimer(device, read_wait) if profiled < profile_limit else None
+            timer = TrainingStepTimer(device, read_wait) if profiled < profile_limit or step < per_epoch_limit else None
             if native:
                 host['tile_prepare'] += frame[3]['tile_prepare_s']
                 mapped_updates += is_mapped_frame(frame[3]['source_frame'])
+                io = frame[3]['tile_io']
+                read_modes[io['mode']] += 1
+                band_bytes += io['read_bytes'] or 0
+                band_calls += io['read_calls'] or 0
                 if timer:
                     timer.times['tile_prepare'] = frame[3]['tile_prepare_s']
             y, gt, valid = (torch.from_numpy(a).to(device) for a in frame[:3])
@@ -498,7 +598,8 @@ def train(c):
                       f"parts={plan['parts']} part_hw={plan['part_hw']} batch_size={c['batch_size']} "
                       f"checkpoint_activations={net.checkpoint_activations} "
                       f"output_hw={hw} (one full-frame loss/update)", flush=True)
-            opt.zero_grad(set_to_none=True)
+            if pending == 0:
+                opt.zero_grad(set_to_none=True)
             if timer:
                 timer.mark('transfer_and_prepare')
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
@@ -517,6 +618,7 @@ def train(c):
                 timer.mark('forward')
             if native:
                 terms = loss_terms(pred, gt, valid, c)
+                spread.add_(tile_spread(pred, gt, valid))
                 if c.get('use_global_depth'):
                     terms['global_l1'] = coarse_loss(coarse, mass, coverage)
                     terms['loss'] = terms['loss'] + c['global_loss_weight'] * terms['global_l1']
@@ -534,18 +636,20 @@ def train(c):
                 sums[name] = sums.get(name, 0.) + value.detach()
             if timer:
                 timer.mark('loss')
-            scaler.scale(terms['loss']).backward()
+            scaler.scale(terms['loss'] / accum if accum > 1 else terms['loss']).backward()
+            pending += 1
             if timer:
                 timer.mark('backward')
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=not amp)
-            scaler.step(opt)
-            scaler.update()
+            if pending == accum or (seen == source_count and step % batches_per_frame == 0):
+                finish_update(pending)
+                attempts += 1
+                pending = 0
             if timer:
                 timer.mark('optimizer')
             last_loss = terms['loss'].detach()
             if sys.stdout.isatty():
-                show_progress(epoch, c['epochs'], step, (len(rows)-len(empty_indices))*batches_per_frame, last_loss.item())
+                show_progress(epoch, c['epochs'], step, source_count*batches_per_frame, last_loss.item(),
+                              scan=(seen, source_count, len(empty_indices)) if check_frame else None)
             if preview_every and (step == 1 or step % preview_every == 0):
                 with _timed(seconds, 'preview', device):
                     preview_training_frame(net, c, device, train_folder, epoch, step, rows[idx], frame)
@@ -574,6 +678,7 @@ def train(c):
                     record.pop('phase_grid_xy')
                     record.pop('phase_mask_mode')
                     record.update(spatial_mode='tiles', sensor_hw=meta['sensor_hw'],
+                                  tile_io=io, accumulation_steps=accum, optimizer_step=(pending == 0),
                                   tile_mmap_used=is_mapped_frame(meta['source_frame']),
                                   window_origins_yx=starts, frame_hw=meta['hw'])
                     if c.get('use_global_depth'):
@@ -592,6 +697,12 @@ def train(c):
                                   peak_allocated_mib=torch.cuda.max_memory_allocated(device)/2**20)
                 with (run / 'train_timing.jsonl').open('a', encoding='utf8') as stream:
                     stream.write(json.dumps(record) + '\n')
+        if pending:
+            # Final file(s) may have been rejected during the first epoch.
+            finish_update(pending)
+            attempts += 1
+        if check_frame and native and raw_input:
+            save_train_filter(run, rows, c, screen_path, reused)
         if not audit_enabled and epoch == 1 and (empty_indices or skipped_at_prepare):
             skipped = [r['source'] for r in skipped_at_prepare]
             for i in sorted(empty_indices):
@@ -602,8 +713,16 @@ def train(c):
             rows = [row for i, row in enumerate(rows) if i not in empty_indices]
         if not rows or not step:
             raise ValueError(no_supervision)
+        completed = completed_updates - before_epoch
         if native:
+            pred_std, gt_std, bias = (spread/step).tolist()
+            norm_sum, clipped, nonfinite = grad_stats.tolist()
             summary = dict(epoch=epoch, updates=step, windows=tile_count, overlapping_pairs=pair_count,
+                           optimizer_steps=completed, optimizer_skipped=attempts-completed,
+                           mean_tile_pred_std_m=pred_std, mean_tile_gt_std_m=gt_std, mean_tile_bias_m=bias,
+                           optimizer_attempts=attempts, nonfinite_grad_norms=int(nonfinite),
+                           mean_grad_norm_before_clip=norm_sum/(attempts-nonfinite) if attempts > nonfinite else None,
+                           grad_clipped_fraction=clipped/(attempts-nonfinite) if attempts > nonfinite else None,
                            window_supervised_fraction=valid_visits/total_visits,
                            **{key: value.item()/step for key, value in sums.items()})
             with (run / 'tile_training.jsonl').open('a', encoding='utf8') as stream:
@@ -640,8 +759,17 @@ def train(c):
         total = perf_counter() - began
         seconds['other'] = total - sum(seconds.values())
         # CPU waits/preparation are included in training and can overlap GPU work.
+        # With prefetch off, tile selection runs on the training thread *after*
+        # read_wait. With prefetch on, the worker already includes selection.
+        input_blocked = host['read_wait'] + (0 if c.get('train_prefetch', False) else host['tile_prepare'])
         timing = dict(epoch=epoch, depth_backend=net.backend, spatial_mode='tiles' if native else 'phase',
+                      parameters=params, trainable=trainable, device=str(device), amp=amp,
+                      optimizer_steps=completed, optimizer_skipped=attempts-completed,
+                      train_prefetch=c.get('train_prefetch', False), optimizer_attempts=attempts,
+                      scanned_frames=seen, skipped_frames=len(empty_indices), tile_read_batches=read_modes,
+                      bands_bytes=band_bytes, bands_read_calls=band_calls, filter_cache_hit=check_frame and reused,
                       total_s=total, seconds=seconds, training_host_s=host, train_frames=len(rows),
+                      input_blocked_s=input_blocked,
                       updates=step, profiled_steps=profiled-profiled_before, mapped_updates=mapped_updates,
                       preview_frames=previews, validation_frames=result['evaluation']['retained_frames'],
                       validation_export=export, train_eval_frames=train_eval_frames)

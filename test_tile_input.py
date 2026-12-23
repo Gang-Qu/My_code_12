@@ -9,7 +9,7 @@ import tifffile
 
 from data import read_pair
 from settings import SETTINGS
-from tile_input import is_mapped_frame, mapped_training_frame
+from tile_input import is_mapped_frame, mapped_training_frame, tile_read_stats
 from train import optimization_batches, training_batches, training_frames, whole_frame
 
 
@@ -25,7 +25,8 @@ class MappedTrainingWindows(unittest.TestCase):
         self.y[20:30, 30:60] = np.nan
         self.y[90, 100:102] = [np.inf, -np.inf]
         self.z[80:82, 70:76] = [.6, 9., 0., np.nan, np.inf, -np.inf]
-        self.cfg = dict(SETTINGS, tile_mmap=True, training_input='raw', use_global_depth=False,
+        self.cfg = dict(SETTINGS, tile_mmap=True, tile_read_mode='mmap',
+                        training_input='raw', use_global_depth=False,
                         spatial_mode='tiles', center_crop_hw=[152, 206], expected_hw=None,
                         sensor_hw=None, tile_hw=[56, 84], overlap_hw=[14, 28], batch_size=4,
                         train_batches_per_frame=2, train_prefetch=False, overlap_loss_weight=.05)
@@ -77,20 +78,65 @@ class MappedTrainingWindows(unittest.TestCase):
                 for x, y in zip(a[:3], b[:3]):
                     np.testing.assert_array_equal(x, y)
 
+    def test_bands_are_lazy_and_reuse_overlapping_sensor_rows(self):
+        c = dict(self.cfg, tile_read_mode='bands')
+        with patch('tile_input.np.memmap', side_effect=AssertionError('unexpected mmap')):
+            frame = mapped_training_frame(self.row, c)
+            self.assertTrue(is_mapped_frame(frame))
+            self.assertEqual(tile_read_stats(frame), dict(mode='bands', read_bytes=0, read_calls=0))
+            full = read_pair(self.row['image'], self.row['depth'], c, training=True)
+            self.assertEqual(tile_read_stats(full), dict(mode='full', read_bytes=None, read_calls=None))
+            self.assertEqual(frame[3]['sensor_origin_yx'], full[3]['sensor_origin_yx'])
+            # Band reads use the uncropped file stride, preserving the crop origin.
+            for region, nrows, calls in [
+                (np.s_[20:45, 3:30], 25, 2), (np.s_[20:45, 99:200], 25, 2),
+                (np.s_[33:85, 2:20], 65, 4), (np.s_[0:28, :], 85, 6),
+                (np.s_[10:70], 85, 6), (np.s_[151:200, 180:220], 86, 8),
+                (np.s_[:], 152, 10), (np.s_[76], 152, 10),
+            ]:
+                for actual, expected in zip(frame[:3], full[:3]):
+                    np.testing.assert_array_equal(actual[region], expected[region])
+                self.assertEqual(tile_read_stats(frame),
+                                 dict(mode='bands', read_bytes=2*nrows*self.y.strides[0], read_calls=calls))
+            self.assertEqual(tile_read_stats(mapped_training_frame(self.row, c))['read_bytes'], 0)
+        legacy = dict(c)
+        del legacy['tile_read_mode']
+        self.assertEqual(tile_read_stats(mapped_training_frame(self.row, legacy)),
+                         dict(mode='mmap', read_bytes=None, read_calls=None))
+
+    def test_bands_and_full_reader_have_identical_training_batches(self):
+        for crop, hw in [(None, [56, 84]), ([152, 206], [56, 84]), ([33, 65], [56, 84])]:
+            c = dict(self.cfg, tile_read_mode='bands', train_prefetch=True, center_crop_hw=crop,
+                     tile_hw=hw)
+            reference = self.batches(dict(c, tile_mmap=False))
+            batches = list(training_batches([self.row], [0], c, True, False, 0., 12))
+            self.assertEqual(len(reference), len(batches))
+            for (_, actual, _), expected in zip(batches, reference):
+                self.assertEqual(actual[3]['window_origins_yx'], expected[3]['window_origins_yx'])
+                self.assertEqual(tile_read_stats(actual[3]['source_frame'])['mode'], 'bands')
+                for x, y in zip(actual[:3], expected[:3]):
+                    np.testing.assert_array_equal(x, y)
+                preview = whole_frame(actual, self.row, c)
+                original = whole_frame(expected, self.row, c)
+                for x, y in zip(preview[:3], original[:3]):
+                    np.testing.assert_array_equal(x, y)
+                self.assertEqual(preview[3], original[3])
+
     def test_sparse_fallback_and_first_pass_full_filter(self):
         self.z[:] = 0
         self.z[161, 215] = 3.
         self.write()
         self.assertEqual(self.batches(self.cfg, first=True), [None])
         c = dict(self.cfg, min_train_depth_percent=0.)
-        a = self.batches(c)
         b = self.batches(c, first=True)
         self.assertFalse(is_mapped_frame(b[0][3]['source_frame']))
-        self.assertEqual(len(a), len(b))
-        for got, want in zip(a, b):
-            self.assertEqual(got[3]['window_origins_yx'], want[3]['window_origins_yx'])
-            for left, right in zip(got[:3], want[:3]):
-                np.testing.assert_array_equal(left, right)
+        for mode in ('bands', 'mmap'):
+            a = self.batches(dict(c, tile_read_mode=mode))
+            self.assertEqual(len(a), len(b))
+            for got, want in zip(a, b):
+                self.assertEqual(got[3]['window_origins_yx'], want[3]['window_origins_yx'])
+                for left, right in zip(got[:3], want[:3]):
+                    np.testing.assert_array_equal(left, right)
 
     def test_unsupported_inputs_use_existing_reader(self):
         for update in (dict(spatial_mode='phase'), dict(use_global_depth=True),
@@ -103,6 +149,7 @@ class MappedTrainingWindows(unittest.TestCase):
             mapped_training_frame(self.row, dict(self.cfg, sensor_hw=[400, 501]))
         self.write(compression='deflate')
         self.assertIsNone(mapped_training_frame(self.row, self.cfg))
+        self.assertIsNone(mapped_training_frame(self.row, dict(self.cfg, tile_read_mode='bands')))
         self.assertFalse(is_mapped_frame(self.batches(self.cfg)[0][3]['source_frame']))
         self.write(units='DN')
         with self.assertRaisesRegex(ValueError, 'tagged detector DN'):
