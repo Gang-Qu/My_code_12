@@ -8,6 +8,14 @@ from settings import SETTINGS, tiled
 
 TIFF_EXT = {'.tif', '.tiff'}
 EXT = TIFF_EXT | {'.png', '.jpg', '.jpeg', '.bmp'}
+_DEFAULT_EXTENSIONS = {
+    'train_image_extensions': sorted(TIFF_EXT),
+    'depth_extensions': sorted(TIFF_EXT),
+    'val_image_extensions': sorted(EXT),
+    'real_image_extensions': sorted(EXT),
+}
+
+
 def read_array(path, *, check_camera_units=False, sensor_tags=None):
     path=Path(path)
     if path.suffix.lower() in ('.tif','.tiff'):
@@ -138,7 +146,11 @@ def apply_sensor_crop(meta, sensor_meta, *, require_full=False):
 
 
 def configured_extensions(config, key):
-    values = config.get(key, SETTINGS[key])
+    # Older settings.py files and checkpoints predate the four format keys.
+    # Do not index SETTINGS in a get() default: Python evaluates it eagerly.
+    if key not in _DEFAULT_EXTENSIONS:
+        raise ValueError(f'Unknown image extension setting: {key}')
+    values = config.get(key, SETTINGS.get(key, _DEFAULT_EXTENSIONS[key]))
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, (list, tuple)) or not values or not all(isinstance(v, str) for v in values):

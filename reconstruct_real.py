@@ -234,7 +234,13 @@ def inference_model(settings, report_path):
         # Sensor calibration belongs to the current acquisition, independent of model weights.
         for key in ('real_camera_profile', 'real_origin_xy', 'real_black_dn', 'real_dn_per_unit',
                     'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile', 'real_dir', 'real_image_extensions'):
-            config[key] = settings.get(key, SETTINGS[key])
+            if key in settings:
+                config[key] = settings[key]
+            elif key in SETTINGS:
+                config[key] = SETTINGS[key]
+            else:
+                # Let the reader use its built-in default for older settings files.
+                config.pop(key, None)
         config.update(inference_options(settings))
         if settings.get('inference_geometry') == 'settings' or settings.get('sim_origin_xy') is not None:
             config['sim_origin_xy'] = settings.get('sim_origin_xy')

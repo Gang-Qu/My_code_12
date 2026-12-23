@@ -9,10 +9,11 @@ from PIL import Image
 import tifffile
 import torch
 
-from evaluate import evaluate
-from data import keep_training_frame, read_pair, train_depth_threshold
+from evaluate import evaluate, standalone
+from data import EXT, TIFF_EXT, configured_extensions, keep_training_frame, read_pair, train_depth_threshold
 from model import DepthModel
 from prepare_dataset import prepare
+from reconstruct_real import inference_model, sampling_rule
 from settings import SETTINGS
 from train import train, training_records
 
@@ -100,6 +101,43 @@ class DepthFilterTests(unittest.TestCase):
             (folder/'empty.TIF').unlink()
             with self.assertRaisesRegex(ValueError, 'tif'):
                 training_records(c)
+
+    def test_extension_defaults_with_legacy_settings_and_runtime_overrides(self):
+        with TemporaryDirectory() as tmp, patch.dict(SETTINGS):
+            for key in ('train_image_extensions', 'depth_extensions',
+                        'val_image_extensions', 'real_image_extensions'):
+                SETTINGS.pop(key, None)
+            c = self.fixture(Path(tmp))
+            for key in ('train_image_extensions', 'depth_extensions'):
+                self.assertEqual(configured_extensions(c, key), TIFF_EXT)
+            for key in ('val_image_extensions', 'real_image_extensions'):
+                self.assertEqual(configured_extensions(c, key), EXT)
+            self.assertEqual(configured_extensions({'train_image_extensions': 'PNG'},
+                                                   'train_image_extensions'), {'.png'})
+            with self.assertRaisesRegex(ValueError, 'train_image_extensions'):
+                configured_extensions({'train_image_extensions': []}, 'train_image_extensions')
+            self.assertEqual(len(training_records(c)[0]), 2)
+            prepare(c)
+            self.assertEqual(len(training_records(dict(c, training_input='prepared'))[0]), 1)
+
+    def test_legacy_extensions_on_checkpoint_replay(self):
+        with TemporaryDirectory() as tmp, patch.dict(SETTINGS):
+            for key in ('train_image_extensions', 'depth_extensions',
+                        'val_image_extensions', 'real_image_extensions'):
+                SETTINGS.pop(key, None)
+            root = Path(tmp)
+            c = dict(self.fixture(root), spatial_mode='tiles', depth_backend='psf_corr',
+                     use_refiner=False, inference_checkpoint=str(root/'model.pt'))
+            net = DepthModel(c, load_pretrained=False)
+            torch.save(dict(model=net.state_dict(), config=c, rule=sampling_rule(c)), c['inference_checkpoint'])
+            _, replay, _ = inference_model(c, root/'loaded.json')
+            self.assertEqual(configured_extensions(replay, 'real_image_extensions'), EXT)
+            for split, suffix in [('train', '.TIF'), ('test', '.png')]:
+                with patch('evaluate.evaluate') as evaluate_mock:
+                    standalone(dict(c, standalone_eval_split=split))
+                    pairs = evaluate_mock.call_args.args[2]
+                    self.assertEqual(len(pairs), 2)
+                    self.assertTrue(all(y.suffix == suffix and z.suffix == '.tif' for y, z in pairs))
 
     def test_configurable_training_and_label_formats(self):
         with TemporaryDirectory() as tmp:

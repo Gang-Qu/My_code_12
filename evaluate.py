@@ -3,7 +3,7 @@ from time import perf_counter
 import numpy as np
 from pathlib import Path
 
-from data import keep_training_frame, paired_files, read_pair, train_depth_threshold
+from data import configured_extensions, keep_training_frame, paired_files, read_pair, train_depth_threshold
 from metrics import EpochStats
 from outputs import write_depth_report, save_result
 from reconstruct_real import inference_model, inference_options, geometry, reconstruct
@@ -101,10 +101,10 @@ def standalone(settings):
     config.update(strict_inference_weights=settings['strict_inference_weights'],
                   min_train_depth_percent=train_depth_threshold(settings),
                   test_save_npz=settings.get('test_save_npz', True), standalone_eval_split=split,
-                  train_image_extensions=settings['train_image_extensions'],
-                  val_image_extensions=settings['val_image_extensions'], depth_extensions=settings['depth_extensions'],
                   **inference_options(settings))
     prefix = 'train' if training else 'val'
+    for key in (prefix + '_image_extensions', 'depth_extensions'):
+        config[key] = sorted(configured_extensions(settings, key))
     config.update({prefix+key: settings[prefix+key] for key in ('_y', '_depth')})
     pairs = paired_files(settings[prefix+'_y'], settings[prefix+'_depth'], training=training, config=config)
     return evaluate(net, config, pairs, folder, settings['device'], label, split=split)
