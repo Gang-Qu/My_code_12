@@ -84,6 +84,19 @@ class NativePipeline(unittest.TestCase):
             for batch in timing:
                 self.assertEqual(batch['part_hw'], [42, 56])
                 self.assertTrue(all(15 <= y <= 54 and 28 <= x <= 76 for y, x in batch['window_origins_yx']))
+                self.assertGreater(batch['seconds']['tile_prepare'], 0)
+                self.assertFalse(batch['tile_mmap_used'])
+            epoch_time = json.loads((run/'epoch_timing.jsonl').read_text())
+            self.assertEqual(epoch_time['updates'], 2)
+            self.assertEqual(epoch_time['profiled_steps'], len(timing))
+            self.assertEqual(epoch_time['preview_frames'], 1)
+            self.assertEqual(epoch_time['train_eval_frames'], 1)
+            self.assertEqual(epoch_time['validation_frames'], 1)
+            self.assertAlmostEqual(epoch_time['total_s'], sum(epoch_time['seconds'].values()))
+            for stage in ('training', 'preview', 'checkpoint', 'validation', 'train_eval', 'real'):
+                self.assertGreater(epoch_time['seconds'][stage], 0)
+            for stage in ('read_wait', 'tile_prepare'):
+                self.assertAlmostEqual(epoch_time['training_host_s'][stage], sum(t['seconds'][stage] for t in timing))
             test = run/'test/epoch001'
             rates = json.loads((run/'learning_rates.jsonl').read_text())
             self.assertEqual(rates['metric_value'], json.loads((test/'metrics.json').read_text())['mae_m'])

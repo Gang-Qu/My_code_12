@@ -103,6 +103,18 @@ def load_training_weights(net, c):
     if backend == 'yolo':
         weights_key = f"yolo_{c['yolo_size']}_weights"
     order = ('checkpoint', weights_key) if priority else (weights_key, 'checkpoint')
+    if backend == 'psf_lite':
+        # No external weight source. Ignore DA/YOLO settings left in the same config.
+        order = ('checkpoint',)
+        if not c.get('checkpoint'):
+            if c.get('freeze_psf_lite') or c.get('freeze_encoder'):
+                raise ValueError('Cannot freeze randomly initialized psf_lite weights. '
+                                 'Set checkpoint or disable freeze_encoder and freeze_psf_lite.')
+            total = sum(p.numel() for p in net.parameters())
+            print(f"[weights] psf_lite 从头训练，加载参数 0/{total:,} (numel)，未指定 checkpoint", flush=True)
+            return dict(loaded_numel=0, total_numel=total, skipped_numel=total,
+                        sources={}, details={}, final_psf_lite_source='initialization',
+                        psf_lite_tensor_sources=dict.fromkeys(predictor.state_dict(), 'initialization'))
     sources = {key: str(Path(c[key]).expanduser().resolve()) for key in order if c.get(key)}
     if not sources:
         raise ValueError(f'Set {weights_key} or checkpoint in settings.py')
@@ -126,6 +138,10 @@ def load_training_weights(net, c):
             saved = state['config']
             differences = []
             other_backend = saved.get('depth_backend', 'da') != backend
+            if backend == 'psf_lite' and other_backend:
+                raise ValueError("psf_lite requires a psf_lite checkpoint. Set checkpoint=None to train from scratch.")
+            if backend == 'psf_lite' and saved.get('psf_lite_width', 16) != c.get('psf_lite_width', 16):
+                raise ValueError("psf_lite_width differs from checkpoint. Match the width or use checkpoint=None.")
             if other_backend:
                 differences.append('depth_backend')
             elif backend == 'yolo' and saved.get('yolo_size') != c['yolo_size']:
@@ -165,6 +181,8 @@ def load_training_weights(net, c):
     if not any(detail['loaded'] for detail in details.values()):
         raise ValueError(f'没有匹配当前模型的权重张量，请核对参数名称、形状与权重路径：{sources}')
     used = set(owners.values())
+    if backend == 'psf_lite' and used == {'initialization'}:
+        raise ValueError('checkpoint contains no compatible psf_lite predictor weights')
     if used == {'initialization'} and 'depth_backend' in details.get('checkpoint', {}).get('config_differences', ()):
         raise ValueError(f'checkpoint belongs to another depth_backend; set {weights_key} for {backend}')
     counts = _parameter_counts(net, loaded_keys)
@@ -210,8 +228,11 @@ class DepthModel(nn.Module):
             configure_attention(self.da, c['attention_backend'])
         elif self.backend == 'yolo':
             self.yolo = _yolo_adapter().build_yolo(c['yolo_size'])
+        elif self.backend == 'psf_lite':
+            from psf_lite import PSFLite
+            self.psf_lite = PSFLite(c.get('psf_lite_width', 16))
         else:
-            raise ValueError("depth_backend must be 'da' or 'yolo'")
+            raise ValueError("depth_backend must be 'da', 'yolo' or 'psf_lite'")
         memory_key = f'checkpoint_{self.backend}_activations'
         mode = c.get(memory_key, False)
         if mode != 'auto' and type(mode) is not bool:
@@ -234,6 +255,8 @@ class DepthModel(nn.Module):
         if c['use_coordinate_prior']:
             if self.backend == 'da':
                 self.coord_embed = nn.Conv2d(2, self.da.pretrained.embed_dim, 14, stride=14, bias=False)
+            elif self.backend == 'psf_lite':
+                self.coord_embed = nn.Conv2d(2, c.get('psf_lite_width', 16), 1, bias=False)
             else:
                 self.coord_embed = nn.Conv2d(2, 3, 1, bias=False)
             nn.init.zeros_(self.coord_embed.weight)
@@ -250,6 +273,8 @@ class DepthModel(nn.Module):
     def encoder_decoder(self):
         if self.backend == 'da':
             return self.da.pretrained, self.da.depth_head
+        if self.backend == 'psf_lite':
+            return self.psf_lite.encoder, self.psf_lite.decoder
         split = len(self.yolo.yaml['backbone'])
         return self.yolo.model[:split], self.yolo.model[split:]
 
@@ -278,6 +303,9 @@ class DepthModel(nn.Module):
         if self.backend == 'yolo':
             return _yolo_adapter().predict_yolo(
                 self.yolo, parts, self.coord_embed(xy) if xy is not None else None)
+        if self.backend == 'psf_lite':
+            position = None if xy is None else self.coord_embed(F.avg_pool2d(xy, 2, ceil_mode=True))
+            return self.psf_lite(parts, position)
         pad = (0, -w % 14, 0, -h % 14)
         x = model_input(F.pad(parts, pad))
         tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)
@@ -295,7 +323,7 @@ class DepthModel(nn.Module):
         return torch.cat(preds)
 
     def forward_global(self, overview, frame_hw, origin_yx, sensor_hw):
-        """Run the same DA once on the complete ROI, without the native-pitch refiner."""
+        """Run the shared network once on the complete ROI, without the native-pitch refiner."""
         coords = None
         if self.coord_embed is not None:
             coords = sensor_coordinates(overview.shape, frame_hw, origin_yx, overview.device)

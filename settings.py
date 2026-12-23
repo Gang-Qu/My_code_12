@@ -12,7 +12,7 @@ SETTINGS = dict(
     train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
     tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
     overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
-    use_global_depth=False,  # DA + tiles 训练时启用共享权重的全图粗深度约束
+    use_global_depth=False,  # DA 或 psf_lite 配合 tiles 可启用共享权重的全图粗深度约束
     global_max_side=672,  # 全图分支长边上限，按比例缩小，不改变原始窗口
     global_loss_weight=.2,  # 全图粗深度的有效面积加权 L1，单位 m
     global_blend=.5,  # 0 仅增加全图监督，1 完整采用低频偏差校正
@@ -41,7 +41,9 @@ SETTINGS = dict(
     min_train_depth_percent=80.,  # train and test: minimum percent of crop pixels with in-range GT (inclusive)
     dataset_audit=False,  # True generates the full pre-training depth-range report
     depth_scale=1., depth_min=.6, depth_max=9.,
-    depth_backend='da',  # 'da' or 'yolo'; old checkpoints default to DA
+    depth_backend='da',  # 'da'、'yolo' 或 'psf_lite'。小模型从头训练时 checkpoint=None
+    psf_lite_width=16, lr_psf_lite=3e-4,  # 小模型编码器、解码器及坐标层独立于 DA 微调学习率
+    checkpoint_psf_lite_activations='auto', freeze_psf_lite=False,
     yolo_size='n',  # 'n' or 's'; only the selected local weight file is opened
     yolo_n_weights='weights/yolo26n-depth.pt', yolo_s_weights='weights/yolo26s-depth.pt',
     yolo_weight_priority=True, freeze_yolo=False,
@@ -60,7 +62,8 @@ SETTINGS = dict(
     inference_precision='float32',  # 'float16' / 'bfloat16' enable CUDA autocast for reconstruction
     fast_reconstruction_export=False,  # uncompressed NPZ and low-compression full-resolution PNG
     profile_train_steps=0,  # e.g. 10: synchronized per-stage times for first N training updates
-    train_prefetch=False,  # overlap one CPU frame read with current training step
+    train_prefetch=True,  # overlap one CPU frame read with current training step
+    tile_mmap=True,  # 支持的线性浮点 TIFF 在完成整帧筛查后按窗口读取
     profile_reconstruction=False,  # per-frame read, inference, metrics and export wall times
     lr_encoder=1e-6, lr_decoder=5e-6, lr_extra=1e-5, seed=41,
     lr_scheduler='none',  # 'plateau' 按 val_y / val_depth 的整图结果调节，'none' 固定
@@ -107,6 +110,9 @@ def validate_spatial(c, *, training=False):
     if c.get('phase_mask_mode', 'fixed') not in ('fixed', 'regular'):
         raise ValueError("phase_mask_mode='learned' only applies to spatial_mode='phase'")
     if training:
+        for key in ('train_prefetch', 'tile_mmap'):
+            if key in c and type(c[key]) is not bool:
+                raise ValueError(f'{key} must be True or False')
         if c.get('training_input') != 'raw':
             raise ValueError("spatial_mode='tiles' requires training_input='raw'. "
                              "Use spatial_mode='phase' for prepared mask caches.")

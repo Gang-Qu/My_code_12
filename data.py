@@ -52,6 +52,13 @@ def convert_measurement(a, c, path):
     if a.ndim==3 and a.shape[-1] in (3,4):a=a[...,:3]
     elif a.ndim!=2:raise ValueError(f'Expected gray/RGB image: {path}')
     valid=np.isfinite(a).all(-1) if a.ndim==3 else np.isfinite(a)
+    # Native optical TIFFs already use the final units. Skip several 77 MiB
+    # copies per full-sensor frame, including on the exact first-epoch audit.
+    if (a.ndim == 2 and dtype == np.float32 and c['input_encoding'] == 'linear'
+            and c['black_level'] == 0. and c['white_level'] is None and c['gain'] == 1.):
+        if a.flags.writeable and valid.all():
+            return a, valid
+        return np.where(valid, a, np.float32(0)), valid
     a=np.nan_to_num(a.astype(np.float32),nan=0.,posinf=0.,neginf=0.)
     white=c['white_level']
     if white is None:white=float(np.iinfo(dtype).max) if np.issubdtype(dtype,np.integer) else 1.
@@ -183,7 +190,9 @@ def read_pair(image, depth, c, training=False, audit=None):
     sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
     y, valid = measurement(image, c, sensor_meta=sensor_meta)
     source_hw = y.shape
-    z = read_array(depth).astype(np.float32) * c['depth_scale']
+    z = read_array(depth).astype(np.float32, copy=False)
+    if c['depth_scale'] != 1.:
+        z = z * c['depth_scale']
     if audit is not None:
         from depth_audit import depth_counts
         audit.update(source=str(depth), original=depth_counts(z, c['depth_min'], c['depth_max']))
@@ -216,4 +225,7 @@ def read_pair(image, depth, c, training=False, audit=None):
     if audit is not None:
         audit.update(meta)
         audit.update(crop=depth_counts(z[region], c['depth_min'], c['depth_max']))
-    return y[region], np.where(valid, z, 0)[region], valid[region], meta
+    target = z[region]
+    if supervised != pixels or not target.flags.writeable:
+        target = np.where(valid[region], target, np.float32(0))
+    return y[region], target, valid[region], meta

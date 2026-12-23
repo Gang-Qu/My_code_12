@@ -226,6 +226,17 @@ class DepthFilterTests(unittest.TestCase):
                     self.assertEqual((profile['hw'], profile['parts'], profile['da_chunks']), ([28, 56], 8, 2))
                     self.assertTrue(profile['prefetch'])
                     self.assertGreater(profile['seconds']['backward'], 0)
+                    epochs = [json.loads(line) for line in (run/'epoch_timing.jsonl').read_text().splitlines()]
+                    self.assertEqual([t['profiled_steps'] for t in epochs], [1, 0])
+                    self.assertEqual([t['validation_export'] for t in epochs], [False, True])
+                    self.assertEqual([t['train_eval_frames'] for t in epochs], [0, 1])
+                    self.assertEqual(epochs[0]['seconds']['train_eval'], 0)
+                    self.assertGreater(epochs[1]['seconds']['train_eval'], 0)
+                    for t in epochs:
+                        self.assertEqual(t['spatial_mode'], 'phase')
+                        self.assertEqual(t['training_host_s']['tile_prepare'], 0)
+                        self.assertEqual(t['mapped_updates'], 0)
+                        self.assertAlmostEqual(t['total_s'], sum(t['seconds'].values()))
                     self.assertFalse((run/'depth_range_audit.json').exists())
                     for epoch in (1, 2):
                         train_path = run/f'train/epoch{epoch:03d}'

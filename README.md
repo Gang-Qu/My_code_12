@@ -1,6 +1,57 @@
-# My_code_12 · DA 与 YOLO26-Depth 大图米制深度重建
+# My_code_12 · PSF-Lite、DA 与 YOLO26-Depth 大图米制深度重建
 
 输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。新训练默认使用全视场连续裁块、传感器绝对坐标和重叠窗口一致性监督。
+
+## 800 张全视场数据如何先测速度
+
+可直接从单通道测量训练 [PSF-Lite](psf_lite.py)。在 [settings.py](settings.py) 的 `SETTINGS` 中修改已有项，保留自己的数据路径。默认后端仍为 DA，切换小模型只需修改 `depth_backend` 并核对以下值。更新旧目录时请同时更新 [tile_input.py](tile_input.py)、[train.py](train.py)、[model.py](model.py) 等本次变更的文件。
+
+```python
+depth_backend='psf_lite', checkpoint=None,
+psf_lite_width=16, lr_psf_lite=3e-4,
+freeze_psf_lite=False, freeze_encoder=False,
+spatial_mode='tiles', training_input='raw',
+tile_hw=[588, 812], overlap_hw=[140, 140], batch_size=2,
+use_coordinate_prior=True, use_global_depth=False, use_refiner=False,
+train_prefetch=True, tile_mmap=True,
+profile_train_steps=10,
+```
+
+运行 `python train.py`。无需下载 DA 或 YOLO 权重。训练时 `checkpoint` 可改为相同宽度的 PSF-Lite 检查点以初始化权重，优化器和轮次重新开始。独立测试和实拍请设置 `inference_checkpoint` 为训练目录下的 `checkpoints/epoch_XXX.pt`，再分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。不允许直接用随机小模型做独立推理。
+
+### 光学线索和网络结构
+
+相位编码让深度影响局部模糊的形状、方向与尺度。输入来自同一相机，网络可以直接学习灰度邻域、视场坐标与米制深度的关系。[PhaseCam3D](https://github.com/YichengWu/PhaseCam3D) 展示了相位编码单帧深度重建的思路。本实现借鉴 [GuideDepth](https://arxiv.org/abs/2203.04206) 的原图引导解码和 [NAFNet](https://arxiv.org/abs/2204.04676) 的乘法门控，自行实现并沿用原仓库的测量值和监督接口。
+
+| 步骤 | 默认单窗口特征 C×H×W | 保留的信息 |
+|---|---|---|
+| 原始测量 | 1×588×812 | 线性强度，保留原像素间距 |
+| 2×2 邻域重排和 3×3 卷积 | 4×294×406 → 16×294×406 | 四个相邻像素立即混合，同时加入这一小格的传感器坐标。四个位置不会分开独立预测 |
+| 编码器 | 32×147×203 → 64×74×102 → 128×37×51 | 5×5 逐通道卷积、门控和残差，最深层的膨胀率为 1、2、1，覆盖较大散斑 |
+| 解码器 | 64×74×102 → 32×147×203 → 16×294×406 | 通道投影、双线性上采样和同尺度跳连 |
+| 细节修正 | 1×588×812，与原灰度拼为 2 通道，再经 8 → 1 通道 | 预测残差，加到粗输出后用 softplus 得到正的连续米制深度。未强制裁到训练深度范围 |
+
+训练仍使用有效像素米制 L1、相邻像素深度差损失和重叠区一致性损失，默认权重为 1、0.1、0.05。测试保持全分辨率，按传感器绝对位置推理，重叠区使用归一化余弦权重融合。奇数宽高只在底部或右侧复制一个像素完成重排，输出恢复原尺寸。保留 `phase` 接口，建议先用连续 `tiles`，以免把紧邻的散斑结构拆开。
+
+**可辨识性有限。** 局部空间不变且核能量归一时，一块常量灰度区域的内部卷积仍是相同常量。纹理不足时，局部观测可能无法决定绝对深度。DA 的预训练先验在这类区域可能有优势。若小模型边缘清楚但整块偏深或偏浅，第二组实验可打开 `use_global_depth=True`，观察低分辨率全图约束能否减少跨窗偏差。全局缩小会改变散斑尺度，需独立验证。若仿真很好而实拍整体偏差大，请优先检查下节中的黑电平、平场和曝光尺度。
+
+### 哪部分花了时间
+
+以 800 张均通过筛查的 3672×5496 图为例。一次更新处理同一帧的两个重叠窗口。普通轮约 800 次更新，共 1600 个训练窗口。全图推理每张需要 8×8 个窗口。默认每轮第 1、200、400、600、800 步各重建一张整图预览，另有 320 个推理窗口。验证每张再增加 64 个。每第五轮额外回测完整训练集时再增加 **51,200** 个窗口。这个额外回测只能解释特定轮次变慢。
+
+| 观测 | 解释和调整 |
+|---|---|
+| `epoch_timing.jsonl` | 每轮记录 `total_s` 和互斥的 `seconds.training/preview/checkpoint/validation/train_eval/real/other`。训练含输入等待，预览单列。计时从进入该轮开始，排除启动检查 |
+| `training_host_s` | `read_wait` 为主线程等待，`tile_prepare` 为选窗、读取映射页和组批耗时。预取时后者在工作线程执行，可与 GPU 和等待时间重叠，不能再累加到总耗时 |
+| `mapped_updates` | 实际使用只读映射的更新数。默认第一轮整图筛查，通常从第二轮开始有值。比较不同模型时应对齐轮次 |
+| `train_timing.jsonl` | `profile_train_steps=10` 同步计时前 10 次更新。查看第 2–10 步的 `forward`、`backward`、`optimizer` 与 `loss`，定位后设回 0 |
+| `preview`、`validation` 或 `train_eval` 过长 | 可分别试 `train_save_every=0`、`inference_batch_size=2`、`test_save_npz=False`、`fast_reconstruction_export=True`、`train_eval_max_frames=16`。最后一项只缩减训练集回测样本。验证仍覆盖所有合格测试帧 |
+
+原流程每轮整读约 129 GB 的未压缩 float32 测量和深度数据。现在线性、连续、可映射的单通道 float32 TIFF 和米制 float32 TIFF 在通过筛查后按需读窗。预取在后台准备下一批窗口，保留相同顺序、掩膜和坐标。预览、评估、全图监督、压缩文件、DN 标定和需要转换的输入仍整读。网络盘随机读较慢时可用 `tile_mmap=False` 做对照。
+
+运行 [benchmark_depth.py](benchmark_depth.py) 可在本机比较三个后端。固定同一组合成重叠窗口，随机初始化，包含损失、反向、梯度裁剪和 AdamW，排除数据读取和整图评估。CUDA 默认预热 5 步、统计 20 步并报告峰值已分配显存。未安装 YOLO 依赖会跳过该项。一次双线程 CPU 实验中，预热 1 步后 3 步中位数为 PSF-Lite 1.20 秒、DA ViT-S 6.17 秒，含坐标投影分别为 349,314 和 24,935,617 个参数。GPU 时间与真实数据精度须另外测量。
+
+建议保留相同场景划分、窗口数、重叠区、输入尺度与验证频率，同时比较同更新次数和同训练时间的结果。检查独立场景的 `mae_m`、`accuracy_3pct`、`detail.jump_gradient_mae_m`、分距离误差以及 `tile_consistency`。后者只能检查窗口间一致性。实拍还需用已知距离的平面和深度台阶分别检查整图偏差及边界位置。
 
 ## 实拍过亮与分块偏差的排查
 
@@ -36,7 +87,7 @@ max_files_per_group=20,
 
 ### 2. 旧权重先做全图约束对照
 
-在 `settings.py` 指定下列选项。先用 `False`，再改成 `True`，分别运行 `reconstruct_real.py` 和 `evaluate.py`。实拍输出按时间保存。独立仿真评测会写入 `output/evaluation`，两次运行应给不同的 `output`。全图分支与原分块共用同一套 DA 参数，可直接读旧的 tiles 权重。旧权重没有学过全图尺度，建议先用小幅校正进行对照。
+在 `settings.py` 指定下列选项。先用 `False`，再改成 `True`，分别运行 `reconstruct_real.py` 和 `evaluate.py`。实拍输出按时间保存。独立仿真评测会写入 `output/evaluation`，两次运行应给不同的 `output`。全图分支与原分块共用同一套模型参数，可直接读旧的 tiles 权重。旧权重没有学过全图尺度，建议先用小幅校正进行对照。
 
 ```python
 inference_checkpoint=r'D:\runs\checkpoints\epoch_060.pt',
@@ -48,7 +99,7 @@ global_grid_hw=[1, 1],
 report_tile_consistency=True,
 ```
 
-`inference_global_depth=None` 复现检查点里的全图设置，旧检查点默认关闭。`True` 使用当前全图参数，`False` 关闭全图校正。该覆盖只用于独立测试和实拍。训练中的验证、预览与实拍始终使用训练配置。只支持 `depth_backend='da'` 和 `spatial_mode='tiles'`。
+`inference_global_depth=None` 复现检查点里的全图设置，旧检查点默认关闭。`True` 使用当前全图参数，`False` 关闭全图校正。该覆盖只用于独立测试和实拍。训练中的验证、预览与实拍始终使用训练配置。只支持 `spatial_mode='tiles'` 配合 `depth_backend='da'` 或 `'psf_lite'`。
 
 实拍结果中的 `tile_consistency.json` 和仿真 `metrics.json` 的 `per_image[].tile_consistency` 按左右、上下与整体比较相邻窗口。统计在余弦拼接前完成，`local` 和 `corrected` 分别是校正前和校正后。关闭时二者相同。单位均为米。
 
@@ -70,7 +121,7 @@ global_loss_weight=.2, global_blend=.5, global_grid_hw=[2, 3],
 inference_global_depth=None, report_tile_consistency=True,
 ```
 
-全图指中心裁剪之后的整幅 ROI。原分辨率窗口保留原始像素间距。全图支路将 3672×5496 测量按比例面积下采样为 449×672，传感器坐标仍对应原图像素中心。两个尺度共享 DA 和坐标嵌入，局部细化器只用于原分辨率窗口。训练每次参数更新都重新预测粗深度。推理每幅图只预测一次粗深度，按窗口采样，不生成额外的全尺寸参考深度张量。
+全图指中心裁剪之后的整幅 ROI。原分辨率窗口保留原始像素间距。全图支路将 3672×5496 测量按比例面积下采样为 449×672，传感器坐标仍对应原图像素中心。两个尺度共用同一后端和坐标嵌入，可选的额外细化器只用于原分辨率窗口。训练每次参数更新都重新预测粗深度。推理每幅图只预测一次粗深度，按窗口采样，不生成额外的全尺寸参考深度张量。
 
 对每个窗口，以 L 表示局部深度，G 表示从全图粗深度按该窗口的传感器坐标双线性采样的参考值。先将 G−L 区域平均到 `global_grid_hw`，再双线性放大得到缓变偏差 D。输出为
 
@@ -82,7 +133,7 @@ $$Z=(1-\alpha)L+\alpha\max(0,L+D).$$
 
 $$L_{global}=\frac{\sum |P\,A(M)-A(MT)|}{\sum A(M)}.$$
 
-无效真值先置零。全图分支输入只含测量与可选的传感器坐标，标签和掩膜仅参与训练监督。两个尺度的梯度都回传至同一套 DA。参数量不变，训练会多一次粗图前向与反向。显存不足时可降低 `global_max_side` 或开启 `checkpoint_da_activations=True`。
+无效真值先置零。全图分支输入只含测量与可选的传感器坐标，标签和掩膜仅参与训练监督。两个尺度的梯度都回传至同一套模型。参数量不变，训练会多一次粗图前向与反向。显存不足时可降低 `global_max_side` 或开启对应模型的激活重算。
 
 ## 如何切换全分辨率 phase
 
@@ -237,15 +288,16 @@ real_each_epoch=True,
 
 对于小散斑，4×2 子图的分解会拆开邻近测量像素。建议比较 `use_refiner=False/True` 两组训练，后者在全分辨率用原始测量和回填深度预测局部修正。也可在同一小块上测试 `phase_grid_xy=[1,1]` 作为保留邻接的对照。比较同一批独立场景的米制 MAE、3% 准确率及分距离误差。若要评价四角，请单独验证覆盖四角的区域，不能从中心裁剪成绩推断全场精度。
 
-## 在 settings.py 切换 DA 与 YOLO26-Depth
+## 在 settings.py 切换模型
 
 | 使用的模型 | `depth_backend` | 需设置的权重 |
 |---|---|---|
 | Depth Anything V2（默认） | `'da'` | 依下节设置 metric 或 relative 权重 |
+| PSF-Lite | `'psf_lite'` | 从头训练使用 `checkpoint=None`。独立推理必须填 `inference_checkpoint` |
 | YOLO26n-Depth | `'yolo'` | `yolo_size='n'`，`yolo_n_weights='weights/yolo26n-depth.pt'` |
 | YOLO26s-Depth | `'yolo'` | `yolo_size='s'`，`yolo_s_weights='weights/yolo26s-depth.pt'` |
 
-首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。两者在 `inference_checkpoint=None` 时直接使用所选预训练模型；将其设为训练生成的 `epoch_XXX.pt` 路径时，自动恢复该次训练的模型，采样和裁剪配置由 `inference_geometry` 决定。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
+首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。DA 和 YOLO 在 `inference_checkpoint=None` 时可直接使用预训练模型。三个后端都支持将它设为训练得到的 `epoch_XXX.pt` 以恢复模型，采样和裁剪配置由 `inference_geometry` 决定。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
 
 ## 选择 metric 或 relative 预训练权重
 
@@ -517,18 +569,19 @@ phase_grid_xy = [4, 2]
 | False | True | 回填后，用整图测量与粗深度预测深度残差 |
 | True | True | 同时使用坐标编码和整图残差修正 |
 
-### DA 和 YOLO 如何编码位置
+### 各后端如何编码位置
 
-新训练默认 `use_coordinate_prior=True`。两种后端都会用采样坐标将预测回填到整图；打开这个开关后，深度预测器也能直接使用每个采样像素的位置。开关关闭时，DA 仍保留 DINOv2 的位置嵌入，YOLO 仍保留骨干网络自身的空间运算。[设置](settings.py) · [取点、预测与回填](model.py)
+新训练默认 `use_coordinate_prior=True`。所有后端都会用采样坐标将预测回填到整图，打开这个开关后，深度预测器也能直接使用每个采样像素的位置。开关关闭时，DA 仍保留 DINOv2 的位置嵌入，YOLO 仍保留骨干网络自身的空间运算。[设置](settings.py) · [取点、预测与回填](model.py)
 
 **phase 坐标系。** 设经过 resize 和中心裁剪后的大图为 `H×W`，左上角为 `(0,0)`。对每个子图像素，按它在这幅大图中的真实行列 `(y,x)` 计算两个通道 `u = 2y/max(H−1,1) − 1`、`v = 2x/max(W−1,1) − 1`，边缘补位的坐标输入置零。例如两张互补子图的左上像素位于同一采样单元，却可对应不同的原始采样点，因此它们的 `(u,v)` 可以不同。可学习掩码改变取点时，坐标随测量值按同一规则交换。这里的原点随裁剪窗口移动。[采样坐标](sampling.py) · [坐标归一化](model.py)
 
 | 后端 | 网络本身的位置处理 | 打开坐标先验后的注入方式 |
 |---|---|---|
+| PSF-Lite | 将相邻 2×2 测量重排为 4 个通道 | 对同格归一化坐标做平均，经零初始化的无偏置 1×1 卷积投影，加入第一层灰度特征，默认 32 个可学习参数，学习率为 `lr_psf_lite` |
 | DA（metric 和 relative） | DINOv2 为子图内每个 patch 加上可学习的绝对位置嵌入。网格尺寸变化时，对预训练的二维 patch 位置表做双三次插值。 | 用无偏置的 14×14 卷积、步长 14，将子图每个 patch 内 196 个采样点的双通道坐标投影为一个向量（ViT-S 为 384 维），加到对应的图像 patch token。随后拼入 CLS token，加上 DINOv2 的位置嵌入，再进入 Transformer。 |
 | YOLO26n/s-Depth | 骨干的 C2PSA 注意力块对 value 特征做 3×3 逐通道卷积，并将结果加到注意力输出，提供局部空间信息。 | 将灰度值复制为三通道。无偏置的 1×1 卷积把每个采样点的 `(u,v)` 投影成三个偏移量，加到该像素的三个输入通道，再送入 YOLO。每个通道的输入为 `灰度 + w₁·u + w₂·v`，三个通道一共学习 6 个权重。 |
 
-两种坐标投影都从零权重开始，因此首次加入时对同权重模型的输出贡献为零。训练时投影参数进入 AdamW 的 `lr_extra` 参数组，默认学习率为 `1e-5`。冻结 DA 或 YOLO 后，已开启的坐标投影仍可训练。[DA token 实现](da_vendor/depth_anything_v2/dinov2.py) · [YOLO 输入实现](yolo_depth.py) · [YOLO 原生注意力实现](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/block.py#L1319-L1344) · [优化器参数组](train.py)
+三种坐标投影都从零权重开始，因此首次加入时对同权重模型的输出贡献为零。DA 和 YOLO 的投影参数进入 AdamW 的 `lr_extra` 参数组，默认学习率为 `1e-5`。冻结 DA 或 YOLO 后，已开启的坐标投影仍可训练。[DA token 实现](da_vendor/depth_anything_v2/dinov2.py) · [YOLO 输入实现](yolo_depth.py) · [YOLO 原生注意力实现](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/block.py#L1319-L1344) · [优化器参数组](train.py)
 
 整合器是三层 3×3 卷积，末层零初始化，输出为粗深度加残差。可用 `freeze_da=True` 只训练已开启的附加模块；使用固定掩码且两个模块都关闭时须允许至少深度头训练。[模型实现](model.py)
 
