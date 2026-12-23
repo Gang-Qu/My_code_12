@@ -240,8 +240,8 @@ def inference_model(settings, report_path):
             config['sim_origin_xy'] = settings.get('sim_origin_xy')
         resolve_inference_geometry(net, config, settings)
         return net, config, Path(path).stem
-    if settings.get('depth_backend') == 'psf_lite':
-        raise ValueError("psf_lite 无内置权重。请先训练并设置 inference_checkpoint 为保存的 epoch_*.pt。")
+    if settings.get('depth_backend') in ('psf_lite', 'psf_corr'):
+        raise ValueError(f"{settings['depth_backend']} 无内置权重。请先训练并设置 inference_checkpoint 为保存的 epoch_*.pt。")
     config = dict(settings, checkpoint=None, strict_weight_load=strict)
     resolve_global(config, settings)
     validate_spatial(config)

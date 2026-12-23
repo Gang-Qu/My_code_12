@@ -32,11 +32,12 @@ from train_filter import filter_entry, load_train_filter, save_train_filter
 def optimizer_for(net, c):
     groups = []
     encoder, decoder = net.encoder_decoder()
-    lite = getattr(net, 'backend', None) == 'psf_lite'
+    lite = getattr(net, 'backend', None) in ('psf_lite', 'psf_corr')
     if lite:
-        rate = c.get('lr_psf_lite', 3e-4)
+        key = f'lr_{net.backend}'
+        rate = c.get(key, 3e-4)
         if not isinstance(rate, (float, int)) or isinstance(rate, bool) or not np.isfinite(rate) or rate <= 0:
-            raise ValueError('lr_psf_lite must be positive and finite')
+            raise ValueError(f'{key} must be positive and finite')
     for module, lr in ((encoder, c['lr_encoder']), (decoder, c['lr_decoder']),
                        (net.coord_embed, c['lr_extra']), (net.refiner, c['lr_extra'])):
         if module is not None:
@@ -239,7 +240,7 @@ def training_frames(rows, order, c, raw, filter_frame, threshold):
             started = perf_counter()
 
 
-def optimization_batches(frames, c, epoch):
+def optimization_batches(frames, c, epoch, rows=None):
     """Decode once and transfer only the sampled crops plus an optional small overview."""
     for idx, frame, wait in frames:
         if frame is None or not tiled(c):
@@ -258,6 +259,9 @@ def optimization_batches(frames, c, epoch):
             info = dict(meta, source_frame=frame, window_origins_yx=[(oy+r, ox+x) for r, x in origins])
             if overview is not None:
                 info['overview'] = overview
+            if c.get('psf_texture_weight', 0.) > 0:
+                from texture_pairs import read_texture_tiles
+                info['texture_pair'] = read_texture_tiles(rows[idx], c, *crops, info)
             # Snapshot before prefetch starts the next crop of this same frame.
             io = tile_read_stats(frame)
             if io['mode'] == 'bands':
@@ -277,7 +281,7 @@ def training_batches(rows, order, c, raw, check_frame, threshold, epoch):
     # Use just one worker. Opening the mapping alone does not read the pixels.
     source = dict(c, train_prefetch=False) if prefetch_tiles else c
     frames = training_frames(rows, order, source, raw, check_frame, threshold)
-    batches = optimization_batches(frames, c, epoch)
+    batches = optimization_batches(frames, c, epoch, rows)
     if not prefetch_tiles:
         yield from batches
         return
@@ -432,6 +436,18 @@ def update_weights(net, opt, scaler, amp, pending, accum):
     return norm.detach()
 
 
+def add_corr_terms(terms, pred, gt, valid, aux, c, *, texture_pair=None):
+    from psf_losses import corr_losses, texture_consistency
+    extra = corr_losses(pred, gt, valid, aux, c)
+    terms.update(extra)
+    terms['loss'] = (terms['loss'] + c.get('psf_flat_weight', .3)*extra['flat_l1']
+                     + c.get('psf_multiscale_weight', .25)*extra['multiscale_l1']
+                     + c.get('psf_bin_weight', .1)*extra['bin_ce'])
+    if texture_pair is not None:
+        terms['texture_l1'] = texture_consistency(*texture_pair)
+        terms['loss'] = terms['loss'] + c['psf_texture_weight'] * terms['texture_l1']
+
+
 def train(c):
     validate_spatial(c, training=True)
     native = tiled(c)
@@ -485,6 +501,11 @@ def train(c):
     if not rows:
         raise ValueError(no_supervision)
     check_split_overlap(rows, pairs, c, raw_input, audit_enabled)
+    paired_textures = c.get('psf_texture_weight', 0.) > 0
+    if paired_textures:
+        from texture_pairs import prepare_texture_pairs
+        alternate = prepare_texture_pairs(rows, pairs, c)
+        check_split_overlap(alternate, pairs, c, raw=True, prefiltered=True)
     screen_path, reused = None, False
     if native and raw_input and not audit_enabled:
         screen_path, reused = load_train_filter(rows, c)
@@ -520,6 +541,11 @@ def train(c):
     if net.backend == 'psf_lite':
         print(f"[psf_lite] width={c.get('psf_lite_width', 16)} "
               f"contrast_gain={net.psf_lite.contrast_gain}", flush=True)
+    use_corr = net.backend == 'psf_corr'
+    if use_corr:
+        bank = net.psf_corr.encoder.bank
+        print(f"[psf_corr] lags={bank.lags} noise_floor={bank.noise_floor} "
+              f"bins={net.psf_corr.decoder.centres.numel()} paired_textures={paired_textures}", flush=True)
     if c.get('checkpoint'):
         print('[weights] 仅使用模型权重，AdamW 状态、学习率调度、采样轮次重新开始。', flush=True)
     scheduler = make_scheduler(opt, c)
@@ -581,6 +607,8 @@ def train(c):
             if raw_input:
                 meta = frame[3]
                 hw = tuple(y.shape[-2:])
+                if paired_textures:
+                    other_y, joint = (torch.from_numpy(a).to(device) for a in meta['texture_pair'])
                 if c.get('use_global_depth'):
                     overview, mass, coverage = (t.to(device) for t in meta['overview'])
             else:
@@ -605,7 +633,16 @@ def train(c):
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
                 if native:
                     starts = meta['window_origins_yx']
-                    pred = net.forward_tiles(y, starts, meta['sensor_hw'])
+                    if use_corr:
+                        pred, aux = net.forward_tiles(y, starts, meta['sensor_hw'], return_aux=True)
+                        # Compare two native predictions before any global correction.
+                        # The alternate image never sees an overview of the first scene.
+                        texture_pair = None
+                        if paired_textures:
+                            second = net.forward_tiles(other_y, starts, meta['sensor_hw'])
+                            texture_pair = (pred, second, joint)
+                    else:
+                        pred = net.forward_tiles(y, starts, meta['sensor_hw'])
                     if c.get('use_global_depth'):
                         origin = meta['sensor_origin_yx']
                         coarse = net.forward_global(overview, meta['hw'], origin, meta['sensor_hw'])
@@ -618,6 +655,8 @@ def train(c):
                 timer.mark('forward')
             if native:
                 terms = loss_terms(pred, gt, valid, c)
+                if use_corr:
+                    add_corr_terms(terms, pred, gt, valid, aux, c, texture_pair=texture_pair)
                 spread.add_(tile_spread(pred, gt, valid))
                 if c.get('use_global_depth'):
                     terms['global_l1'] = coarse_loss(coarse, mass, coverage)
@@ -691,6 +730,10 @@ def train(c):
                     record['yolo_size'] = c['yolo_size']
                 elif net.backend == 'psf_lite':
                     record['psf_lite_width'] = c.get('psf_lite_width', 16)
+                elif use_corr:
+                    record.update(psf_corr_width=c.get('psf_corr_width', 16),
+                                  psf_depth_bins=net.psf_corr.decoder.centres.numel(),
+                                  paired_textures=paired_textures)
                 if device.type == 'cuda':
                     record.update(gpu=torch.cuda.get_device_name(device),
                                   device_total_mib=torch.cuda.get_device_properties(device).total_memory/2**20,

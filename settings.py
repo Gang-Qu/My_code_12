@@ -12,7 +12,7 @@ SETTINGS = dict(
     train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
     tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
     overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
-    use_global_depth=False,  # DA 或 psf_lite 配合 tiles 可启用共享权重的全图粗深度约束
+    use_global_depth=False,  # DA、psf_lite、psf_corr 配合 tiles 可选全图粗深度约束
     global_max_side=672,  # 全图分支长边上限，按比例缩小，不改变原始窗口
     global_loss_weight=.2,  # 全图粗深度的有效面积加权 L1，单位 m
     global_blend=.5,  # 0 仅增加全图监督，1 完整采用低频偏差校正
@@ -41,7 +41,16 @@ SETTINGS = dict(
     min_train_depth_percent=80.,  # train and test: minimum percent of crop pixels with in-range GT (inclusive)
     dataset_audit=False,  # True generates the full pre-training depth-range report
     depth_scale=1., depth_min=.6, depth_max=9.,
-    depth_backend='da',  # 'da'、'yolo' 或 'psf_lite'。小模型从头训练时 checkpoint=None
+    depth_backend='da',  # 'da'、'yolo'、'psf_lite' 或 'psf_corr'。小模型从头训练时 checkpoint=None
+    psf_corr_width=16, lr_psf_corr=3e-4, freeze_psf_corr=False,
+    checkpoint_psf_corr_activations='auto',
+    psf_corr_lags=[2, 3, 5, 7],  # 分别在 2、4 像素尺度取四方向相关
+    psf_noise_floor=.01,  # 线性测量单位，抑制低纹理区域的噪声放大
+    psf_depth_bins=43,  # 含 depth_min 与 depth_max。0.6–9 m 时相邻中心间隔 0.2 m
+    psf_flat_threshold_m=.02, psf_flat_weight=.3,
+    psf_multiscale_weight=.25, psf_bin_weight=.1,
+    psf_texture_weight=0.,  # 有同深度不同纹理的第二套仿真测量时可设 .1
+    psf_texture_y='', psf_texture_depth='',  # 对齐的同名测量和真值，真值可共用 train_depth
     psf_lite_width=16, lr_psf_lite=3e-4,  # 小模型编码器、解码器及坐标层独立于 DA 微调学习率
     psf_lite_contrast_gain=0.,  # 0 保持旧输入。实验组可设 4，局部高频增强仅送入编码器
     checkpoint_psf_lite_activations='auto', freeze_psf_lite=False,
@@ -96,6 +105,16 @@ def tiled(c):
 def validate_spatial(c, *, training=False):
     from global_depth import validate_global
     validate_global(c, training=training)
+    if c.get('depth_backend') == 'psf_corr':
+        from psf_corr import validate_corr
+        validate_corr(c)
+        if training:
+            from psf_losses import validate_corr_losses
+            validate_corr_losses(c)
+            if c.get('psf_texture_weight', 0.) and not (c.get('psf_texture_y') and c.get('psf_texture_depth')):
+                raise ValueError('psf_texture_weight > 0 requires psf_texture_y and psf_texture_depth')
+    elif training and c.get('psf_texture_weight', 0.):
+        raise ValueError("psf_texture_weight requires depth_backend='psf_corr'")
     if not tiled(c):
         from sampling import phase_plan
         phase_plan((1, 1), c.get('phase_grid_xy', [4, 2]))

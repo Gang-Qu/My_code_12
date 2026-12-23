@@ -9,10 +9,10 @@ from metrics import loss_terms, make_amp
 from model import DepthModel
 from settings import SETTINGS
 from tile_training import overlap_loss
-from train import optimizer_for
+from train import add_corr_terms, optimizer_for
 
 
-BACKENDS = ('psf_lite', 'da', 'yolo')
+BACKENDS = ('psf_lite', 'psf_corr', 'da', 'yolo')
 CUDA_WARMUP, CUDA_STEPS = 5, 20
 CPU_WARMUP, CPU_STEPS = 1, 3
 
@@ -45,9 +45,14 @@ def benchmark(backend, device):
         t = perf_counter()
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
-            pred = net.forward_tiles(y, starts, shape)
-        loss = loss_terms(pred, gt, valid, c)['loss']
-        loss = loss + c['overlap_loss_weight'] * overlap_loss(pred, valid, starts)
+            if backend == 'psf_corr':
+                pred, aux = net.forward_tiles(y, starts, shape, return_aux=True)
+            else:
+                pred = net.forward_tiles(y, starts, shape)
+        terms = loss_terms(pred, gt, valid, c)
+        if backend == 'psf_corr':
+            add_corr_terms(terms, pred, gt, valid, aux, c)
+        loss = terms['loss'] + c['overlap_loss_weight'] * overlap_loss(pred, valid, starts)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=not amp)

@@ -12,8 +12,8 @@ def validate_global(c, *, training=False):
             raise ValueError(f'{key} must be True or False')
     if not c.get('use_global_depth'):
         return
-    if c.get('spatial_mode') != 'tiles' or c.get('depth_backend', 'da') not in ('da', 'psf_lite'):
-        raise ValueError("use_global_depth=True requires spatial_mode='tiles' and depth_backend='da' or 'psf_lite'")
+    if c.get('spatial_mode') != 'tiles' or c.get('depth_backend', 'da') not in ('da', 'psf_lite', 'psf_corr'):
+        raise ValueError("use_global_depth=True requires spatial_mode='tiles' and depth_backend='da', 'psf_lite' or 'psf_corr'")
     size = c.get('global_max_side')
     if type(size) is not int or size < 14:
         raise ValueError('global_max_side must be an integer >= 14')

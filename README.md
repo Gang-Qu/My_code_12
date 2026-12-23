@@ -1,6 +1,69 @@
-# My_code_12 · PSF-Lite、DA 与 YOLO26-Depth 大图米制深度重建
+# My_code_12 · PSF-Corr、PSF-Lite、DA 与 YOLO26-Depth 大图米制深度重建
 
 输入一幅测量大图，输出同一坐标系的一幅米制深度图。默认后端沿用 My_code_10 的 Depth Anything V2 metric 架构，包括 DINOv2 编码器、原有位置编码和 DPT 深度头。默认使用官方 Hypersim ViT-S 权重。新训练默认使用全视场连续裁块、传感器绝对坐标和重叠窗口一致性监督。
+
+## PSF-Corr · 减少灰度纹理在深度图中的假边缘
+
+旧模型的末端直接读取灰度图，在平面上的图案边界处也可能画出深度台阶。新模型独立提取场景亮度和散斑方向线索，最后只从融合特征修正深度。模型学习的是单幅线性测量与深度的关系，不需要在训练循环里调用 PSF 生成器。默认含坐标层共 **379,051 个参数**。
+
+### 首次训练
+
+同步更新本仓库代码，保留本机数据路径。在 [settings.py](settings.py) 的 `SETTINGS` 内修改已有项，运行 `python train.py`。仓库默认仍为 DA。选中下列配置时无需 DA、YOLO 权重，旧 PSF-Lite 权重也不能用于这个新模型。
+
+```python
+depth_backend='psf_corr', checkpoint=None,
+spatial_mode='tiles', training_input='raw', expected_hw=None,
+tile_hw=[588, 812], overlap_hw=[140, 140], batch_size=2,
+freeze_encoder=False, freeze_psf_corr=False, use_refiner=False,
+lr_psf_corr=3e-4, use_coordinate_prior=True, use_global_depth=False,
+psf_texture_weight=0., train_prefetch=True, tile_mmap=True, tile_read_mode='bands',
+```
+
+先确认启动行显示 `backend=psf_corr`。独立测试与实拍时将 `inference_checkpoint` 指向本次训练的 `checkpoints/epoch_XXX.pt`，分别运行 `evaluate.py` 和 `reconstruct_real.py`。训练加载同模型时检查分箱、深度上下限、通道宽度和相关偏移顺序。权重加载会报告已加载的参数量和总参数量。
+
+### 从单帧测量到连续深度
+
+| 环节 | 默认每窗形状 C×H×W | 实际计算 |
+|---|---|---|
+| 亮度分支 | 1×588×812 → 16×147×203 | 4×4 均值提取低频场景信息，保留原始亮度尺度 |
+| 散斑分支 | 49×147×203 → 16×147×203 | 16 个归一化高频样本、1 个局部能量特征、32 个方向相关特征 |
+| 位置和上下文 | 32×147×203 → 64×74×102 → 128×37×51 | 融合两支，叠加传感器坐标，逐级扩大感受野。最深层汇总整窗上下文 |
+| 粗深度 | 43×147×203 → 1×147×203 | 解码特征在 43 个深度中心上预测概率，以加权均值输出米制粗深度 |
+| 精细化 | 1×147×203 → 1×588×812 | 每个输出像素学习如何加权附近 3×3 个粗深度，再加连续残差。引导特征包括最大分箱概率，该值未经置信度校准 |
+
+[相关特征](psf_correlation.py) 先减去 15×15 局部均值。令余量为 r、局部均方为 E、噪声尺度为 σ。高频通道为 r / √(E + σ²)，能量特征为 E / (E + σ²)。`psf_noise_floor=.01` 使用输入线性强度单位，需根据实际信噪比核验。它和旧模型的 `psf_lite_contrast_gain` 相互独立。
+
+在 2 和 4 像素两种尺度上，从同一中点两侧对称取样，计算水平、垂直、两条对角线的局部相关性。默认 `psf_corr_lags=[2,3,5,7]` 对应单轴间距 4、6、10、14 和 8、12、20、28 像素。对角方向的两个轴分别使用这个间距。实际双瓣间距若集中在别的范围，应先用实拍点阵核对。相关特征也会受到场景纹理和噪声影响，不能把最大相关方向直接等同于深度。
+
+[深度头](psf_corr.py) 默认在 0.6 到 9 m 每隔 0.2 m 设置一个分箱中心。相邻中心的概率可以连续变化，最终预测不取整，默认细化残差限制在 ±0.1 m。若修改深度范围，检查 `psf_depth_bins` 和间距。奇数尺寸保留原边界。
+
+### 训练监督和对照实验
+
+保留原始米制 L1、深度梯度误差和重叠窗一致性项。[新增损失](psf_losses.py) 在 `tile_training.jsonl` 中记录未加权的分量，训练 `loss` 为加权总和。测试 `loss` 沿用整图 L1 和梯度误差。比较新旧模型应查看同一批图的 `mae_m` 和 `accuracy_3pct`。
+
+| 训练项 | 权重设置 | 含义 |
+|---|---|---|
+| `flat_l1` | `psf_flat_weight=.3` | 邻接两点的 3×3 有效真值极差都不超过 `psf_flat_threshold_m=.02` 时，惩罚预测与真值的梯度差。保留真实缓坡 |
+| `multiscale_l1` | `psf_multiscale_weight=.25` | 在 4×4 与 16×16 区域比较预测和真值的平均距离，按有效面积加权 |
+| `bin_ce` | `psf_bin_weight=.1` | 每个有效真值向相邻两档按距离投票，混合深度区域保留多峰监督，只在四分之一分辨率计算分类损失 |
+| `texture_l1` | `psf_texture_weight=0.` | 可选。同一几何、同一相机和同一 PSF 下改变物体纹理并重新仿真，约束两帧对应窗口在全图校正前的预测一致 |
+
+**普通单套数据保持配对关闭。** 有第二套测量时可试 `psf_texture_weight=.1`，把 `psf_texture_y` 指向另一套同名测量，`psf_texture_depth` 可填与 `train_depth` 相同的路径。仅使用共同有效像素，要求对应真值和传感器坐标相同。该选项增加读盘和一次局部前向，不影响独立推理。不要用相邻场景、简单复制的测量或仅在成像后贴上纹理的图像。
+
+若整块距离偏移明显，可单独比较 `use_global_depth=True`。整图缩小后只提取场景特征，关闭该尺度的散斑特征，避免把缩小后的间距当成原传感器间距。原尺寸窗口仍走两支。开启后要整读图像，机械硬盘上建议先跑关闭全图约束的基线。
+
+### 能验证什么
+
+运行 [check_psf_corr.py](check_psf_corr.py) 对照旧版增益 4 与新模型。两个模型训练时使用同一批随机纹理，2 m 与 5 m 分别对应两种正交双点方向，双点间隔 10 像素。下表为 CPU FP32、每组 360 步、随机种子 41、17、83 的平均结果，单位为米。
+
+| 简化合成实验 | PSF-Lite | PSF-Corr |
+|---|---:|---:|
+| 未参与训练的双区域窗口 MAE | 0.2648 | 0.1295 |
+| 单一深度平面，原对比度 MAE | 0.1400 | 0.0626 |
+| 单一深度平面，四分之一对比度 MAE | 1.4929 | 0.5289 |
+| 完全无纹理平面 MAE | 1.5345 | 1.5005 |
+
+该间距恰好在采样范围内。种子 83 的双区域误差从 0.2400 上升至 0.2803 m。无纹理时两个深度输入相同，平均绝对误差理论下限为 1.5 m。实拍效果和收敛速度仍需独立验证。建议固定场景划分和输入尺度，同时比较 `detail.other_gradient_mae_m`、`detail.jump_gradient_mae_m` 与整图 MAE，防止单靠抹平真实边缘降低平坦区误差。
 
 ## 机械硬盘训练与 PSF-Lite 收敛排查
 
@@ -87,7 +150,7 @@ profile_tile_steps_per_epoch=10,
 
 原流程每轮整读约 129 GB 的未压缩 float32 测量和深度数据。现在线性、连续、可映射的单通道 float32 TIFF 和米制 float32 TIFF 在通过筛查后按需读窗。预取在后台准备下一批窗口，保留相同顺序、掩膜和坐标。预览、评估、全图监督、压缩文件、DN 标定和需要转换的输入仍整读。网络盘随机读较慢时可用 `tile_mmap=False` 做对照。
 
-运行 [benchmark_depth.py](benchmark_depth.py) 可在本机比较三个后端。固定同一组合成重叠窗口，随机初始化，包含损失、反向、梯度裁剪和 AdamW，排除数据读取和整图评估。CUDA 默认预热 5 步、统计 20 步并报告峰值已分配显存。未安装 YOLO 依赖会跳过该项。一次双线程 CPU 实验中，预热 1 步后 3 步中位数为 PSF-Lite 1.20 秒、DA ViT-S 6.17 秒，含坐标投影分别为 349,314 和 24,935,617 个参数。GPU 时间与真实数据精度须另外测量。
+运行 [benchmark_depth.py](benchmark_depth.py) 可在本机比较四个后端。固定同一组合成重叠窗口，随机初始化，包含损失、反向、梯度裁剪和 AdamW，排除数据读取和整图评估。CUDA 默认预热 5 步、统计 20 步并报告峰值已分配显存。未安装 YOLO 依赖会跳过该项。一次双线程 CPU 实验中，预热 1 步后 3 步中位数为 PSF-Lite 1.20 秒、DA ViT-S 6.17 秒，含坐标投影分别为 349,314 和 24,935,617 个参数。本次另用双线程 CPU 比较两种小模型，输入为两个 588×812 窗，FP32 下 PSF-Lite 和 PSF-Corr 分别为 1.18 秒和 1.48 秒。GPU 时间与真实数据精度须另外测量。
 
 建议保留相同场景划分、窗口数、重叠区、输入尺度与验证频率，同时比较同更新次数和同训练时间的结果。检查独立场景的 `mae_m`、`accuracy_3pct`、`detail.jump_gradient_mae_m`、分距离误差以及 `tile_consistency`。后者只能检查窗口间一致性。实拍还需用已知距离的平面和深度台阶分别检查整图偏差及边界位置。
 
@@ -137,7 +200,7 @@ global_grid_hw=[1, 1],
 report_tile_consistency=True,
 ```
 
-`inference_global_depth=None` 复现检查点里的全图设置，旧检查点默认关闭。`True` 使用当前全图参数，`False` 关闭全图校正。该覆盖只用于独立测试和实拍。训练中的验证、预览与实拍始终使用训练配置。只支持 `spatial_mode='tiles'` 配合 `depth_backend='da'` 或 `'psf_lite'`。
+`inference_global_depth=None` 复现检查点里的全图设置，旧检查点默认关闭。`True` 使用当前全图参数，`False` 关闭全图校正。该覆盖只用于独立测试和实拍。训练中的验证、预览与实拍始终使用训练配置。只支持 `spatial_mode='tiles'` 配合 `depth_backend='da'`、`'psf_lite'` 或 `'psf_corr'`。
 
 实拍结果中的 `tile_consistency.json` 和仿真 `metrics.json` 的 `per_image[].tile_consistency` 按左右、上下与整体比较相邻窗口。统计在余弦拼接前完成，`local` 和 `corrected` 分别是校正前和校正后。关闭时二者相同。单位均为米。
 
@@ -331,11 +394,12 @@ real_each_epoch=True,
 | 使用的模型 | `depth_backend` | 需设置的权重 |
 |---|---|---|
 | Depth Anything V2（默认） | `'da'` | 依下节设置 metric 或 relative 权重 |
+| PSF-Corr | `'psf_corr'` | 只支持连续窗口。首次训练用 `checkpoint=None`，独立推理填本模型的 `inference_checkpoint` |
 | PSF-Lite | `'psf_lite'` | 从头训练使用 `checkpoint=None`。独立推理必须填 `inference_checkpoint` |
 | YOLO26n-Depth | `'yolo'` | `yolo_size='n'`，`yolo_n_weights='weights/yolo26n-depth.pt'` |
 | YOLO26s-Depth | `'yolo'` | `yolo_size='s'`，`yolo_s_weights='weights/yolo26s-depth.pt'` |
 
-首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。DA 和 YOLO 在 `inference_checkpoint=None` 时可直接使用预训练模型。三个后端都支持将它设为训练得到的 `epoch_XXX.pt` 以恢复模型，采样和裁剪配置由 `inference_geometry` 决定。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
+首次使用 YOLO 时运行 `python -m pip install -r requirements-yolo.txt`。将已有的深度权重放在相应位置，也可在 `settings.py` 填绝对路径。训练运行 `python train.py`。独立测试和实拍分别运行 `python evaluate.py` 和 `python reconstruct_real.py`。DA 和 YOLO 在 `inference_checkpoint=None` 时可直接使用预训练模型。四个后端都支持将它设为训练得到的 `epoch_XXX.pt` 以恢复模型，采样和裁剪配置由 `inference_geometry` 决定。[YOLO 配置与整图验证](YOLO26_DEPTH.md)
 
 ## 选择 metric 或 relative 预训练权重
 
@@ -615,11 +679,12 @@ phase_grid_xy = [4, 2]
 
 | 后端 | 网络本身的位置处理 | 打开坐标先验后的注入方式 |
 |---|---|---|
+| PSF-Corr | 使用连续窗口的传感器绝对坐标 | 对同格 4×4 坐标求均值，经无偏置 1×1 卷积加到融合特征，默认 64 个可学习参数，学习率为 `lr_psf_corr` |
 | PSF-Lite | 将相邻 2×2 测量重排为 4 个通道 | 对同格归一化坐标做平均，经零初始化的无偏置 1×1 卷积投影，加入第一层灰度特征，默认 32 个可学习参数，学习率为 `lr_psf_lite` |
 | DA（metric 和 relative） | DINOv2 为子图内每个 patch 加上可学习的绝对位置嵌入。网格尺寸变化时，对预训练的二维 patch 位置表做双三次插值。 | 用无偏置的 14×14 卷积、步长 14，将子图每个 patch 内 196 个采样点的双通道坐标投影为一个向量（ViT-S 为 384 维），加到对应的图像 patch token。随后拼入 CLS token，加上 DINOv2 的位置嵌入，再进入 Transformer。 |
 | YOLO26n/s-Depth | 骨干的 C2PSA 注意力块对 value 特征做 3×3 逐通道卷积，并将结果加到注意力输出，提供局部空间信息。 | 将灰度值复制为三通道。无偏置的 1×1 卷积把每个采样点的 `(u,v)` 投影成三个偏移量，加到该像素的三个输入通道，再送入 YOLO。每个通道的输入为 `灰度 + w₁·u + w₂·v`，三个通道一共学习 6 个权重。 |
 
-三种坐标投影都从零权重开始，因此首次加入时对同权重模型的输出贡献为零。DA 和 YOLO 的投影参数进入 AdamW 的 `lr_extra` 参数组，默认学习率为 `1e-5`。冻结 DA 或 YOLO 后，已开启的坐标投影仍可训练。[DA token 实现](da_vendor/depth_anything_v2/dinov2.py) · [YOLO 输入实现](yolo_depth.py) · [YOLO 原生注意力实现](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/block.py#L1319-L1344) · [优化器参数组](train.py)
+四种坐标投影都从零权重开始，因此首次加入时对同权重模型的输出贡献为零。DA 和 YOLO 的投影参数进入 AdamW 的 `lr_extra` 参数组，默认学习率为 `1e-5`。冻结 DA 或 YOLO 后，已开启的坐标投影仍可训练。[DA token 实现](da_vendor/depth_anything_v2/dinov2.py) · [YOLO 输入实现](yolo_depth.py) · [YOLO 原生注意力实现](https://github.com/ultralytics/ultralytics/blob/c4b667b3ea188a487fe02617bdbb6458d596e4ba/ultralytics/nn/modules/block.py#L1319-L1344) · [优化器参数组](train.py)
 
 整合器是三层 3×3 卷积，末层零初始化，输出为粗深度加残差。可用 `freeze_da=True` 只训练已开启的附加模块；使用固定掩码且两个模块都关闭时须允许至少深度头训练。[模型实现](model.py)
 

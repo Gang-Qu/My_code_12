@@ -39,7 +39,7 @@ def benchmark(c, sample_pairs=SAMPLE_PAIRS, max_attempts=MAX_ATTEMPTS):
     if not 1 <= sample_pairs <= max_attempts:
         raise ValueError("要求 1 <= SAMPLE_PAIRS <= MAX_ATTEMPTS")
     validate_spatial(c, training=True)
-    cfg = dict(c, train_prefetch=False, train_batches_per_frame=1)
+    cfg = dict(c, train_prefetch=False, train_batches_per_frame=1, psf_texture_weight=0.)
     rows, _ = training_records(cfg)
     indices = np.random.default_rng(c['seed']).permutation(len(rows))[:max_attempts]
     print(f"共 {len(rows)} 对文件，最多抽查 {len(indices)} 对，每帧取一批。"

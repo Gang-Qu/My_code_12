@@ -103,18 +103,18 @@ def load_training_weights(net, c):
     if backend == 'yolo':
         weights_key = f"yolo_{c['yolo_size']}_weights"
     order = ('checkpoint', weights_key) if priority else (weights_key, 'checkpoint')
-    if backend == 'psf_lite':
+    if backend in ('psf_lite', 'psf_corr'):
         # No external weight source. Ignore DA/YOLO settings left in the same config.
         order = ('checkpoint',)
         if not c.get('checkpoint'):
-            if c.get('freeze_psf_lite') or c.get('freeze_encoder'):
-                raise ValueError('Cannot freeze randomly initialized psf_lite weights. '
-                                 'Set checkpoint or disable freeze_encoder and freeze_psf_lite.')
+            if c.get(f'freeze_{backend}') or c.get('freeze_encoder'):
+                raise ValueError(f'Cannot freeze randomly initialized {backend} weights. '
+                                 f'Set checkpoint or disable freeze_encoder and freeze_{backend}.')
             total = sum(p.numel() for p in net.parameters())
-            print(f"[weights] psf_lite 从头训练，加载参数 0/{total:,} (numel)，未指定 checkpoint", flush=True)
-            return dict(loaded_numel=0, total_numel=total, skipped_numel=total,
-                        sources={}, details={}, final_psf_lite_source='initialization',
-                        psf_lite_tensor_sources=dict.fromkeys(predictor.state_dict(), 'initialization'))
+            print(f"[weights] {backend} 从头训练，加载参数 0/{total:,} (numel)，未指定 checkpoint", flush=True)
+            return {'loaded_numel': 0, 'total_numel': total, 'skipped_numel': total,
+                    'sources': {}, 'details': {}, f'final_{backend}_source': 'initialization',
+                    f'{backend}_tensor_sources': dict.fromkeys(predictor.state_dict(), 'initialization')}
     sources = {key: str(Path(c[key]).expanduser().resolve()) for key in order if c.get(key)}
     if not sources:
         raise ValueError(f'Set {weights_key} or checkpoint in settings.py')
@@ -138,8 +138,19 @@ def load_training_weights(net, c):
             saved = state['config']
             differences = []
             other_backend = saved.get('depth_backend', 'da') != backend
-            if backend == 'psf_lite' and other_backend:
-                raise ValueError("psf_lite requires a psf_lite checkpoint. Set checkpoint=None to train from scratch.")
+            if backend in ('psf_lite', 'psf_corr') and other_backend:
+                raise ValueError(f"{backend} requires a {backend} checkpoint. Set checkpoint=None to train from scratch.")
+            if backend == 'psf_corr':
+                # Identical matrix sizes do not imply identical lag or depth semantics.
+                defaults = dict(psf_corr_width=16, psf_depth_bins=43, depth_min=None, depth_max=None)
+                wrong = [k for k, v in defaults.items() if saved.get(k, v) != c.get(k, v)]
+                if tuple(saved.get('psf_corr_lags', (2, 3, 5, 7))) != tuple(c.get('psf_corr_lags', (2, 3, 5, 7))):
+                    wrong.append('psf_corr_lags')
+                if wrong:
+                    raise ValueError(f"psf_corr checkpoint differs in {wrong}. Match settings or set checkpoint=None.")
+                if saved.get('psf_noise_floor', .01) != c.get('psf_noise_floor', .01):
+                    differences.append('psf_noise_floor')
+                    print('[weights] psf_noise_floor 与检查点不同，训练将使用当前设置。', flush=True)
             if backend == 'psf_lite' and saved.get('psf_lite_width', 16) != c.get('psf_lite_width', 16):
                 raise ValueError("psf_lite_width differs from checkpoint. Match the width or use checkpoint=None.")
             if (backend == 'psf_lite' and saved.get('psf_lite_contrast_gain', 0.) !=
@@ -185,8 +196,8 @@ def load_training_weights(net, c):
     if not any(detail['loaded'] for detail in details.values()):
         raise ValueError(f'没有匹配当前模型的权重张量，请核对参数名称、形状与权重路径：{sources}')
     used = set(owners.values())
-    if backend == 'psf_lite' and used == {'initialization'}:
-        raise ValueError('checkpoint contains no compatible psf_lite predictor weights')
+    if backend in ('psf_lite', 'psf_corr') and used == {'initialization'}:
+        raise ValueError(f'checkpoint contains no compatible {backend} predictor weights')
     if used == {'initialization'} and 'depth_backend' in details.get('checkpoint', {}).get('config_differences', ()):
         raise ValueError(f'checkpoint belongs to another depth_backend; set {weights_key} for {backend}')
     counts = _parameter_counts(net, loaded_keys)
@@ -235,8 +246,11 @@ class DepthModel(nn.Module):
         elif self.backend == 'psf_lite':
             from psf_lite import PSFLite
             self.psf_lite = PSFLite(c.get('psf_lite_width', 16), c.get('psf_lite_contrast_gain', 0.))
+        elif self.backend == 'psf_corr':
+            from psf_corr import PSFCorr
+            self.psf_corr = PSFCorr(c)
         else:
-            raise ValueError("depth_backend must be 'da', 'yolo' or 'psf_lite'")
+            raise ValueError("depth_backend must be 'da', 'yolo', 'psf_lite' or 'psf_corr'")
         memory_key = f'checkpoint_{self.backend}_activations'
         mode = c.get(memory_key, False)
         if mode != 'auto' and type(mode) is not bool:
@@ -261,6 +275,8 @@ class DepthModel(nn.Module):
                 self.coord_embed = nn.Conv2d(2, self.da.pretrained.embed_dim, 14, stride=14, bias=False)
             elif self.backend == 'psf_lite':
                 self.coord_embed = nn.Conv2d(2, c.get('psf_lite_width', 16), 1, bias=False)
+            elif self.backend == 'psf_corr':
+                self.coord_embed = nn.Conv2d(2, 2*c.get('psf_corr_width', 16), 1, bias=False)
             else:
                 self.coord_embed = nn.Conv2d(2, 3, 1, bias=False)
             nn.init.zeros_(self.coord_embed.weight)
@@ -277,8 +293,9 @@ class DepthModel(nn.Module):
     def encoder_decoder(self):
         if self.backend == 'da':
             return self.da.pretrained, self.da.depth_head
-        if self.backend == 'psf_lite':
-            return self.psf_lite.encoder, self.psf_lite.decoder
+        if self.backend in ('psf_lite', 'psf_corr'):
+            predictor = getattr(self, self.backend)
+            return predictor.encoder, predictor.decoder
         split = len(self.yolo.yaml['backbone'])
         return self.yolo.model[:split], self.yolo.model[split:]
 
@@ -297,7 +314,7 @@ class DepthModel(nn.Module):
                         layer.eval()
         return self
 
-    def predict_parts(self, parts, coords, hw):
+    def predict_parts(self, parts, coords, hw, *, overview=False, return_aux=False):
         h, w = parts.shape[-2:]
         xy = None
         if self.coord_embed is not None:
@@ -310,6 +327,9 @@ class DepthModel(nn.Module):
         if self.backend == 'psf_lite':
             position = None if xy is None else self.coord_embed(F.avg_pool2d(xy, 2, ceil_mode=True))
             return self.psf_lite(parts, position)
+        if self.backend == 'psf_corr':
+            position = None if xy is None else self.coord_embed(F.avg_pool2d(xy, 4, ceil_mode=True))
+            return self.psf_corr(parts, position, overview=overview, return_aux=return_aux)
         pad = (0, -w % 14, 0, -h % 14)
         x = model_input(F.pad(parts, pad))
         tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)
@@ -331,11 +351,12 @@ class DepthModel(nn.Module):
         coords = None
         if self.coord_embed is not None:
             coords = sensor_coordinates(overview.shape, frame_hw, origin_yx, overview.device)
+        options = {'overview': True} if self.backend == 'psf_corr' else {}
         if self.checkpoint_activations and self.training and torch.is_grad_enabled():
-            return checkpoint(self.predict_parts, overview[None], coords, sensor_hw, use_reentrant=False)[0]
-        return self.predict_parts(overview[None], coords, sensor_hw)[0]
+            return checkpoint(self.predict_parts, overview[None], coords, sensor_hw, use_reentrant=False, **options)[0]
+        return self.predict_parts(overview[None], coords, sensor_hw, **options)[0]
 
-    def forward_tiles(self, parts, origins_yx, sensor_hw):
+    def forward_tiles(self, parts, origins_yx, sensor_hw, *, return_aux=False):
         """One batch of contiguous windows. Coordinates refer to physical sensor pixels."""
         if parts.ndim != 3 or len(origins_yx) != len(parts):
             raise ValueError('forward_tiles expects [B,H,W] and one sensor origin per window')
@@ -350,10 +371,13 @@ class DepthModel(nn.Module):
             y = torch.arange(h, device=parts.device)[None, :, None] + start[:, 0, None, None]
             x = torch.arange(w, device=parts.device)[None, None, :] + start[:, 1, None, None]
             coords = torch.stack(torch.broadcast_tensors(y, x), dim=-1)
+        if return_aux and self.backend != 'psf_corr':
+            raise ValueError("return_aux requires depth_backend='psf_corr'")
+        options = {'return_aux': True} if return_aux else {}
         if self.checkpoint_activations and self.training and torch.is_grad_enabled():
-            depth = checkpoint(self.predict_parts, parts, coords, sensor_hw, use_reentrant=False)
+            depth = checkpoint(self.predict_parts, parts, coords, sensor_hw, use_reentrant=False, **options)
         else:
-            depth = self.predict_parts(parts, coords, sensor_hw)
+            depth = self.predict_parts(parts, coords, sensor_hw, **options)
         if self.refiner is not None:
             delta = self.refiner(torch.stack((depth, parts), dim=1))
             depth = depth + delta[:, 0].float()
