@@ -72,6 +72,8 @@ def geometry(y, c, meta=None):
     if tiled(c):
         return {**(meta or {}), 'hw': list(y.shape), 'rule': sampling_rule(c),
                 'tile_plan': tile_plan(y.shape, c),
+                'tile_bias_strength': c.get('tile_bias_strength', 0.),
+                'tile_bias_limit_m': c.get('tile_bias_limit_m', .5),
                 'global_depth': global_options(c),
                 'coordinate_origin': 'sensor top-left, zero-based y,x. Window starts relative to ROI.'}
     grid = c.get('phase_grid_xy', [4, 2])
@@ -116,6 +118,8 @@ def run_real(net, c, folder, device):
                   f'reconstruct={inferred-ready:.3f}s export={perf_counter()-inferred:.3f}s', flush=True)
     if reports:
         data = dict(global_depth=global_options(c), tile_hw=c['tile_hw'], overlap_hw=c['overlap_hw'],
+                    tile_bias_strength=c.get('tile_bias_strength', 0.),
+                    tile_bias_limit_m=c.get('tile_bias_limit_m', .5),
                     per_image=reports)
         (Path(folder)/'tile_consistency.json').write_text(
             json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf8')
@@ -138,8 +142,12 @@ def resolve_global(config, settings):
     config['inference_global_depth'] = override
     config['report_tile_consistency'] = settings.get('report_tile_consistency', False)
     if tiled(config):
+        for key in ('tile_bias_strength', 'tile_bias_limit_m'):
+            if key in settings:
+                config[key] = settings[key]
         print(f"[global] enabled={config.get('use_global_depth', False)} "
               f"source={'checkpoint/config' if override is None else 'override'} "
+              f"tile_bias_strength={config.get('tile_bias_strength', 0.)} "
               f"report_tile_consistency={config['report_tile_consistency']}", flush=True)
 
 
@@ -246,7 +254,7 @@ def inference_model(settings, report_path):
             config['sim_origin_xy'] = settings.get('sim_origin_xy')
         resolve_inference_geometry(net, config, settings)
         return net, config, Path(path).stem
-    if settings.get('depth_backend') in ('psf_lite', 'psf_corr'):
+    if settings.get('depth_backend') in ('psf_lite', 'psf_corr', 'psf_dpt'):
         raise ValueError(f"{settings['depth_backend']} 无内置权重。请先训练并设置 inference_checkpoint 为保存的 epoch_*.pt。")
     config = dict(settings, checkpoint=None, strict_weight_load=strict)
     resolve_global(config, settings)

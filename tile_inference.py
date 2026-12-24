@@ -5,6 +5,7 @@ from numbers import Integral
 
 import torch
 from global_depth import area_reduce, fuse_depth, global_hw
+from tile_bias import TileBias, validate_tile_bias
 from tile_consistency import TileConsistency
 
 
@@ -71,6 +72,8 @@ def tiled_predict(net, frame, c, sensor_origin_yx, sensor_hw, *, diagnostics=Non
     if frame.ndim != 2 or not frame.is_floating_point():
         raise ValueError('frame must be a floating-point [H,W] measurement')
     plan = tile_plan(frame.shape, c)
+    validate_tile_bias(c)
+    bias = TileBias(plan, c) if c.get('tile_bias_strength', 0.) else None
     origin = _pair(sensor_origin_yx, 'sensor_origin_yx', 0)
     sensor = _pair(sensor_hw, 'sensor_hw', 1)
     if any(a+n > s for a, n, s in zip(origin, frame.shape, sensor)):
@@ -100,9 +103,14 @@ def tiled_predict(net, frame, c, sensor_origin_yx, sensor_hw, *, diagnostics=Non
         for (i, j), roi, initial, value in zip(indices, regions, local, depth):
             if tracker is not None:
                 tracker.update(i, j, initial, value)
+            if bias is not None:
+                bias.update(i, j, value)
             output[roi].addcmul_(value.float(), wy[i][:, None] * wx[j][None, :])
+    fit = bias.apply(output, wy, wx) if bias is not None else None
     if not torch.isfinite(output).all():
         raise FloatingPointError('Nonfinite depth in tile reconstruction')
     if tracker is not None:
         diagnostics['tile_consistency'] = tracker.result()
+        if fit is not None:
+            diagnostics['tile_consistency']['bias_fit'] = fit
     return output

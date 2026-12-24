@@ -33,7 +33,22 @@ def read_array(path, *, check_camera_units=False, sensor_tags=None):
             im = im.convert("RGB")
         return np.asarray(im)
 
-def measurement(path, c, *, real=False, sensor_meta=None):
+def check_clip_depth_range(path, tags, c):
+    """A clipped target must correspond to the PSF sampled by the simulator."""
+    optical = tags.get('optical_config_v1')
+    if not isinstance(optical, dict) or optical.get('depth_range_m') is None:
+        return  # Legacy linear TIFFs have no simulation fingerprint.
+    saved = optical['depth_range_m']
+    requested = [c['depth_min'], c['depth_max']]
+    if (not isinstance(saved, (list, tuple)) or len(saved) != 2
+            or not all(type(v) in (int, float) for v in saved)
+            or not np.allclose(saved, requested, rtol=1e-6, atol=1e-7)):
+        raise ValueError(f"{path}: train_depth_policy='clip' requires optical_config_v1.depth_range_m="
+                         f"{saved!r} to match [depth_min, depth_max]={requested!r}. "
+                         "Match the simulated PSF range or use train_depth_policy='ignore'.")
+
+
+def measurement(path, c, *, real=False, sensor_meta=None, check_depth_range=False):
     profile = c.get('real_camera_profile' if real else 'sim_camera_profile')
     manual = real and (c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)
     if manual and profile:
@@ -43,8 +58,10 @@ def measurement(path, c, *, real=False, sensor_meta=None):
         if c['input_encoding'] != 'linear' or c['black_level'] != 0 or c['white_level'] is not None or c['gain'] != 1:
             raise ValueError('Calibrated DN requires linear inputs, black_level=0, white_level=None and gain=1')
         return decode_dn(path, c, real=real, sensor_meta=sensor_meta)
-    tags = {} if sensor_meta is not None else None
+    tags = {} if sensor_meta is not None or check_depth_range else None
     a = read_array(path, check_camera_units=True, sensor_tags=tags)
+    if check_depth_range:
+        check_clip_depth_range(path, tags, c)
     if real and (a.dtype == np.uint16 or (a.dtype.kind == 'f' and np.nanmax(a) > 10)):
         import warnings
         warnings.warn(f'{path}: no real_camera_profile, using legacy intensity scaling. '
@@ -198,9 +215,31 @@ def keep_training_frame(info, threshold):
             (threshold == 0 or info.get('depth_in_range_percent', info.get('depth_in_range_lower_bound_percent', 0)) >= threshold))
 
 
-def read_pair(image, depth, c, training=False, audit=None):
+def clip_training_depth(c):
+    policy = c.get('train_depth_policy', 'ignore')
+    if policy not in ('ignore', 'clip'):
+        raise ValueError("train_depth_policy must be 'ignore' or 'clip'")
+    if policy == 'clip' and (not tiled(c) or c.get('training_input') != 'raw'):
+        raise ValueError("train_depth_policy='clip' requires spatial_mode='tiles', training_input='raw'")
+    return policy == 'clip'
+
+
+def clipped_target(depth, usable, near, far):
+    # Zero, NaN, infinity and unusable detector values must never become endpoint labels.
+    target = np.zeros(depth.shape, dtype=np.float32)
+    np.clip(depth, near, far, out=target, where=usable)
+    return target
+
+
+def read_pair(image, depth, c, training=False, audit=None, *, for_optimization=False, endpoint_masks=None):
+    """Use training geometry independently of training-only target clipping.
+
+    Selection, audit and evaluation always count original in-range depth values.
+    Only the optimizer may additionally supervise positive out-of-range depths.
+    """
+    clip = training and for_optimization and clip_training_depth(c)
     sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
-    y, valid = measurement(image, c, sensor_meta=sensor_meta)
+    y, valid = measurement(image, c, sensor_meta=sensor_meta, check_depth_range=clip)
     source_hw = y.shape
     z = read_array(depth).astype(np.float32, copy=False)
     if c['depth_scale'] != 1.:
@@ -216,18 +255,21 @@ def read_pair(image, depth, c, training=False, audit=None):
     if target is not None and not training and not c.get('resize_before_inference_crop', False):
         target = source_hw
     y, valid, z = resize_pair(y, valid, z, target)
-    in_range = np.isfinite(z) & (z >= c['depth_min']) & (z <= c['depth_max']) & (z > 0)
-    valid = valid & in_range
     region, meta = center_region(source_hw, y.shape, c)
     if sensor_meta is not None:
         apply_sensor_crop(meta, sensor_meta, require_full=c.get('phase_require_full_sensor', False))
-    inside = int(np.count_nonzero(in_range[region]))
-    supervised = int(np.count_nonzero(valid[region]))
-    pixels = in_range[region].size
+    target = z[region]
+    measured = valid[region]
+    positive = np.isfinite(target) & (target > 0)
+    in_range = positive & (target >= c['depth_min']) & (target <= c['depth_max'])
+    valid = measured & in_range
+    inside = int(np.count_nonzero(in_range))
+    supervised = int(np.count_nonzero(valid))
+    pixels = target.size
     # Record causes before zero-filling. Avoid scanning/copying valid depths again.
     below = above = 0
     if inside != pixels:
-        excluded = z[region][~in_range[region]]
+        excluded = target[~in_range]
         below = int(np.count_nonzero((excluded > 0) & (excluded < c['depth_min'])))
         above = int(np.count_nonzero(np.isfinite(excluded) & (excluded > c['depth_max'])))
     meta.update(depth_in_range_percent=100 * inside / pixels, supervised_pixels=supervised,
@@ -236,8 +278,19 @@ def read_pair(image, depth, c, training=False, audit=None):
                                   invalid_measurement_in_range=inside-supervised, supervised=supervised))
     if audit is not None:
         audit.update(meta)
-        audit.update(crop=depth_counts(z[region], c['depth_min'], c['depth_max']))
-    target = z[region]
-    if supervised != pixels or not target.flags.writeable:
-        target = np.where(valid[region], target, np.float32(0))
-    return y[region], target, valid[region], meta
+        audit.update(crop=depth_counts(target, c['depth_min'], c['depth_max']))
+    if endpoint_masks is not None:
+        # Optional test-only compact tags. Keep zero/NaN, detector holes and in-range GT out.
+        tags = np.zeros(target.shape, dtype=np.int8)
+        outside = positive & measured & ~in_range
+        tags[outside & (target < c['depth_min'])] = -1
+        tags[outside & (target > c['depth_max'])] = 1
+        endpoint_masks['tags'] = tags
+    if clip:
+        valid = measured & positive
+        count = int(np.count_nonzero(valid))
+        meta.update(train_supervised_pixels=count, train_clipped_pixels=count-supervised)
+        target = clipped_target(target, valid, c['depth_min'], c['depth_max'])
+    elif supervised != pixels or not target.flags.writeable:
+        target = np.where(valid, target, np.float32(0))
+    return y[region], target, valid, meta

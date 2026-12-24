@@ -32,7 +32,7 @@ from train_filter import filter_entry, load_train_filter, save_train_filter
 def optimizer_for(net, c):
     groups = []
     encoder, decoder = net.encoder_decoder()
-    lite = getattr(net, 'backend', None) in ('psf_lite', 'psf_corr')
+    lite = getattr(net, 'backend', None) in ('psf_lite', 'psf_corr', 'psf_dpt')
     if lite:
         key = f'lr_{net.backend}'
         rate = c.get(key, 3e-4)
@@ -200,7 +200,7 @@ def check_split_overlap(rows, pairs, c, raw, prefiltered):
 
 def load_training_frame(row, c, raw, filter_frame, threshold):
     if raw:
-        frame = read_pair(row['image'], row['depth'], c, training=True)
+        frame = read_pair(row['image'], row['depth'], c, training=True, for_optimization=True)
         if filter_frame and tiled(c):
             row['_screen'] = filter_entry(frame[3])
         return None if filter_frame and not keep_training_frame(frame[3], threshold) else frame
@@ -303,7 +303,7 @@ def whole_frame(frame, row, c):
     if tiled(c):
         source = frame[3].get('source_frame', frame)
         if is_mapped_frame(source):
-            return read_pair(row['image'], row['depth'], c, training=True)
+            return read_pair(row['image'], row['depth'], c, training=True, for_optimization=True)
         return source
     if c.get('training_input', 'prepared') == 'raw':
         return frame
@@ -330,6 +330,9 @@ def preview_training_frame(net, c, device, folder, epoch, step, row, frame):
     summary = dict(epoch=epoch, step=step, source=source.name, preview=name+'.png', hw=list(y.shape),
                    supervised_fraction=float(valid.mean()), pixel_counts=meta.get('pixel_counts'))
     if tiled(c):
+        summary.update(train_depth_policy=c.get('train_depth_policy', 'ignore'),
+                       train_supervised_pixels=int(valid.sum()),
+                       train_clipped_pixels=meta.get('train_clipped_pixels', 0))
         summary.update(window_origins_yx=frame[3]['window_origins_yx'],
                        window_supervised_fractions=frame[2].mean(axis=(1, 2)).tolist())
     with (folder/'previews.jsonl').open('a', encoding='utf8') as stream:
@@ -344,9 +347,11 @@ def evaluate_training(net, c, rows, folder, device, epoch):
 
     def frames():
         raw = c.get('training_input', 'prepared') == 'raw'
-        for idx, frame, _ in training_frames(rows, indices, dict(c, tile_mmap=False), raw, False, train_depth_threshold(c)):
+        # Never count a boundary approximation as a measured depth in a report.
+        metric_cfg = dict(c, tile_mmap=False, train_depth_policy='ignore')
+        for idx, frame, _ in training_frames(rows, indices, metric_cfg, raw, False, train_depth_threshold(c)):
             row = rows[idx]
-            yield train_image_name(row), None, whole_frame(frame, row, c)
+            yield train_image_name(row), None, whole_frame(frame, row, metric_cfg)
 
     return evaluate_frames(net, c, frames(), folder, device, epoch, split='train',
                            train_population=len(rows), progress_total=len(indices))
@@ -537,15 +542,18 @@ def train(c):
           f"lr={[group['lr'] for group in opt.param_groups]}", flush=True)
     if native:
         print(f"[data] tile_mmap={c.get('tile_mmap', False)} tile_read_mode={c.get('tile_read_mode', 'mmap')} "
-              f"prefetch={c.get('train_prefetch', False)}", flush=True)
+              f"prefetch={c.get('train_prefetch', False)} train_depth_policy={c.get('train_depth_policy','ignore')} "
+              f"metrics=in_range_only", flush=True)
     if net.backend == 'psf_lite':
         print(f"[psf_lite] width={c.get('psf_lite_width', 16)} "
               f"contrast_gain={net.psf_lite.contrast_gain}", flush=True)
-    use_corr = net.backend == 'psf_corr'
-    if use_corr:
-        bank = net.psf_corr.encoder.bank
-        print(f"[psf_corr] lags={bank.lags} noise_floor={bank.noise_floor} "
-              f"bins={net.psf_corr.decoder.centres.numel()} paired_textures={paired_textures}", flush=True)
+    use_aux = net.backend in ('psf_corr', 'psf_dpt')
+    if use_aux:
+        predictor = getattr(net, net.backend)
+        bank = predictor.encoder.bank
+        cues = f"lags={bank.lags} noise_floor={bank.noise_floor}" if bank is not None else 'correlation=off'
+        print(f"[{net.backend}] {cues} bins={predictor.decoder.centres.numel()} "
+              f"paired_textures={paired_textures}", flush=True)
     if c.get('checkpoint'):
         print('[weights] 仅使用模型权重，AdamW 状态、学习率调度、采样轮次重新开始。', flush=True)
     scheduler = make_scheduler(opt, c)
@@ -633,7 +641,7 @@ def train(c):
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
                 if native:
                     starts = meta['window_origins_yx']
-                    if use_corr:
+                    if use_aux:
                         pred, aux = net.forward_tiles(y, starts, meta['sensor_hw'], return_aux=True)
                         # Compare two native predictions before any global correction.
                         # The alternate image never sees an overview of the first scene.
@@ -655,7 +663,7 @@ def train(c):
                 timer.mark('forward')
             if native:
                 terms = loss_terms(pred, gt, valid, c)
-                if use_corr:
+                if use_aux:
                     add_corr_terms(terms, pred, gt, valid, aux, c, texture_pair=texture_pair)
                 spread.add_(tile_spread(pred, gt, valid))
                 if c.get('use_global_depth'):
@@ -730,9 +738,10 @@ def train(c):
                     record['yolo_size'] = c['yolo_size']
                 elif net.backend == 'psf_lite':
                     record['psf_lite_width'] = c.get('psf_lite_width', 16)
-                elif use_corr:
-                    record.update(psf_corr_width=c.get('psf_corr_width', 16),
-                                  psf_depth_bins=net.psf_corr.decoder.centres.numel(),
+                elif use_aux:
+                    key = f'{net.backend}_width'
+                    record[key] = c.get(key, 32 if net.backend == 'psf_dpt' else 16)
+                    record.update(psf_depth_bins=predictor.decoder.centres.numel(),
                                   paired_textures=paired_textures)
                 if device.type == 'cuda':
                     record.update(gpu=torch.cuda.get_device_name(device),
@@ -761,6 +770,7 @@ def train(c):
             pred_std, gt_std, bias = (spread/step).tolist()
             norm_sum, clipped, nonfinite = grad_stats.tolist()
             summary = dict(epoch=epoch, updates=step, windows=tile_count, overlapping_pairs=pair_count,
+                           train_depth_policy=c.get('train_depth_policy', 'ignore'),
                            optimizer_steps=completed, optimizer_skipped=attempts-completed,
                            mean_tile_pred_std_m=pred_std, mean_tile_gt_std_m=gt_std, mean_tile_bias_m=bias,
                            optimizer_attempts=attempts, nonfinite_grad_norms=int(nonfinite),

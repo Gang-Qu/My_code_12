@@ -5,7 +5,8 @@ import numpy as np
 import tifffile
 
 from camera_input import sensor_geometry
-from data import TIFF_EXT, apply_sensor_crop, center_region
+from data import (TIFF_EXT, apply_sensor_crop, center_region, check_clip_depth_range,
+                  clip_training_depth, clipped_target)
 from settings import tiled
 
 
@@ -105,10 +106,12 @@ class _ValidWindows:
         self.y, self.z = y, z
         self.shape = z.shape
         self.near, self.far = c['depth_min'], c['depth_max']
+        self.clip = clip_training_depth(c)
 
     def __getitem__(self, region):
         z = self.z[region]
-        return np.isfinite(self.y[region]) & np.isfinite(z) & (z >= self.near) & (z <= self.far) & (z > 0)
+        usable = np.isfinite(self.y[region]) & np.isfinite(z) & (z > 0)
+        return usable if self.clip else usable & (z >= self.near) & (z <= self.far)
 
     def any(self, axis):
         # Sparse fallback in training_windows asks which rows contain valid pixels.
@@ -125,6 +128,8 @@ class _Samples:
     def __getitem__(self, region):
         a = self.values[region]
         keep = np.isfinite(a) if self.valid is None else self.valid[region]
+        if self.valid is not None and self.valid.clip:
+            return clipped_target(a, keep, self.valid.near, self.valid.far)
         return np.where(keep, a, np.float32(0))
 
 
@@ -181,4 +186,6 @@ def mapped_training_frame(row, c):
     else:
         y, z = y[region], z[region]
     valid = _ValidWindows(y, z, c)
+    if valid.clip:
+        check_clip_depth_range(row['image'], tags, c)
     return _Samples(y), _Samples(z, valid), valid, meta

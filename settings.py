@@ -12,7 +12,8 @@ SETTINGS = dict(
     train_batches_per_frame=1,  # 每帧每轮抽几批，每批单独更新一次
     tile_boundary_probability=.25,  # 外侧分区中的起点贴住传感器边缘的概率
     overlap_loss_weight=.05,  # 0 关闭配对，正值时 batch_size 为偶数
-    use_global_depth=False,  # DA、psf_lite、psf_corr 配合 tiles 可选全图粗深度约束
+    tile_bias_strength=0., tile_bias_limit_m=.5,  # 推理重叠区求解每窗偏差，0 关闭，首次试 .5
+    use_global_depth=False,  # DA 和 PSF 系列配合 tiles 可选全图粗深度约束
     global_max_side=672,  # 全图分支长边上限，按比例缩小，不改变原始窗口
     global_loss_weight=.2,  # 全图粗深度的有效面积加权 L1，单位 m
     global_blend=.5,  # 0 仅增加全图监督，1 完整采用低频偏差校正
@@ -41,7 +42,12 @@ SETTINGS = dict(
     min_train_depth_percent=80.,  # train and test: minimum percent of crop pixels with in-range GT (inclusive)
     dataset_audit=False,  # True generates the full pre-training depth-range report
     depth_scale=1., depth_min=.6, depth_max=9.,
-    depth_backend='da',  # 'da'、'yolo'、'psf_lite' 或 'psf_corr'。小模型从头训练时 checkpoint=None
+    train_depth_policy='ignore',  # 'clip' 将有限正越界训练标签夹到边界。仅 raw tiles，评价始终用量程内真值
+    report_test_endpoints=True,  # 测试集另报越界点到量程端点的偏差，不计入 MAE / delta / 3%
+    depth_backend='da',  # 'da'、'yolo'、'psf_lite'、'psf_corr' 或 'psf_dpt'
+    psf_dpt_width=32, lr_psf_dpt=3e-4, freeze_psf_dpt=False,
+    psf_dpt_use_corr=True,  # 关闭后仍保留图像编码、低分辨率自注意力和 DPT 式多尺度解码
+    checkpoint_psf_dpt_activations='auto',
     psf_corr_width=16, lr_psf_corr=3e-4, freeze_psf_corr=False,
     checkpoint_psf_corr_activations='auto',
     psf_corr_lags=[2, 3, 5, 7],  # 分别在 2、4 像素尺度取四方向相关
@@ -105,16 +111,25 @@ def tiled(c):
 def validate_spatial(c, *, training=False):
     from global_depth import validate_global
     validate_global(c, training=training)
-    if c.get('depth_backend') == 'psf_corr':
-        from psf_corr import validate_corr
-        validate_corr(c)
+    if type(c.get('report_test_endpoints', False)) is not bool:
+        raise ValueError('report_test_endpoints must be True or False')
+    if training:
+        from data import clip_training_depth
+        clip_training_depth(c)
+    if c.get('depth_backend') in ('psf_corr', 'psf_dpt'):
+        if c['depth_backend'] == 'psf_dpt':
+            from psf_dpt import validate_dpt
+            validate_dpt(c)
+        else:
+            from psf_corr import validate_corr
+            validate_corr(c)
         if training:
             from psf_losses import validate_corr_losses
             validate_corr_losses(c)
             if c.get('psf_texture_weight', 0.) and not (c.get('psf_texture_y') and c.get('psf_texture_depth')):
                 raise ValueError('psf_texture_weight > 0 requires psf_texture_y and psf_texture_depth')
     elif training and c.get('psf_texture_weight', 0.):
-        raise ValueError("psf_texture_weight requires depth_backend='psf_corr'")
+        raise ValueError("psf_texture_weight requires depth_backend='psf_corr' or 'psf_dpt'")
     if not tiled(c):
         from sampling import phase_plan
         phase_plan((1, 1), c.get('phase_grid_xy', [4, 2]))
@@ -127,6 +142,8 @@ def validate_spatial(c, *, training=False):
             raise ValueError('phase batch_size must be a positive integer')
         return
     from tile_inference import tile_plan
+    from tile_bias import validate_tile_bias
+    validate_tile_bias(c)
     tile_plan((1, 1), c)
     if c.get('expected_hw') is not None or c.get('resize_before_inference_crop', False):
         raise ValueError("spatial_mode='tiles' requires expected_hw=None and "

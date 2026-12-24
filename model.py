@@ -103,7 +103,7 @@ def load_training_weights(net, c):
     if backend == 'yolo':
         weights_key = f"yolo_{c['yolo_size']}_weights"
     order = ('checkpoint', weights_key) if priority else (weights_key, 'checkpoint')
-    if backend in ('psf_lite', 'psf_corr'):
+    if backend in ('psf_lite', 'psf_corr', 'psf_dpt'):
         # No external weight source. Ignore DA/YOLO settings left in the same config.
         order = ('checkpoint',)
         if not c.get('checkpoint'):
@@ -138,17 +138,23 @@ def load_training_weights(net, c):
             saved = state['config']
             differences = []
             other_backend = saved.get('depth_backend', 'da') != backend
-            if backend in ('psf_lite', 'psf_corr') and other_backend:
+            if backend in ('psf_lite', 'psf_corr', 'psf_dpt') and other_backend:
                 raise ValueError(f"{backend} requires a {backend} checkpoint. Set checkpoint=None to train from scratch.")
-            if backend == 'psf_corr':
+            if backend in ('psf_corr', 'psf_dpt'):
                 # Identical matrix sizes do not imply identical lag or depth semantics.
-                defaults = dict(psf_corr_width=16, psf_depth_bins=43, depth_min=None, depth_max=None)
+                defaults = dict(psf_depth_bins=43, depth_min=None, depth_max=None)
+                if backend == 'psf_dpt':
+                    defaults.update(psf_dpt_width=32, psf_dpt_use_corr=True)
+                else:
+                    defaults.update(psf_corr_width=16)
                 wrong = [k for k, v in defaults.items() if saved.get(k, v) != c.get(k, v)]
-                if tuple(saved.get('psf_corr_lags', (2, 3, 5, 7))) != tuple(c.get('psf_corr_lags', (2, 3, 5, 7))):
+                optical = backend == 'psf_corr' or c.get('psf_dpt_use_corr', True)
+                lags = (2, 3, 5, 7)
+                if optical and tuple(saved.get('psf_corr_lags', lags)) != tuple(c.get('psf_corr_lags', lags)):
                     wrong.append('psf_corr_lags')
                 if wrong:
-                    raise ValueError(f"psf_corr checkpoint differs in {wrong}. Match settings or set checkpoint=None.")
-                if saved.get('psf_noise_floor', .01) != c.get('psf_noise_floor', .01):
+                    raise ValueError(f"{backend} checkpoint differs in {wrong}. Match settings or set checkpoint=None.")
+                if optical and saved.get('psf_noise_floor', .01) != c.get('psf_noise_floor', .01):
                     differences.append('psf_noise_floor')
                     print('[weights] psf_noise_floor 与检查点不同，训练将使用当前设置。', flush=True)
             if backend == 'psf_lite' and saved.get('psf_lite_width', 16) != c.get('psf_lite_width', 16):
@@ -196,7 +202,7 @@ def load_training_weights(net, c):
     if not any(detail['loaded'] for detail in details.values()):
         raise ValueError(f'没有匹配当前模型的权重张量，请核对参数名称、形状与权重路径：{sources}')
     used = set(owners.values())
-    if backend in ('psf_lite', 'psf_corr') and used == {'initialization'}:
+    if backend in ('psf_lite', 'psf_corr', 'psf_dpt') and used == {'initialization'}:
         raise ValueError(f'checkpoint contains no compatible {backend} predictor weights')
     if used == {'initialization'} and 'depth_backend' in details.get('checkpoint', {}).get('config_differences', ()):
         raise ValueError(f'checkpoint belongs to another depth_backend; set {weights_key} for {backend}')
@@ -249,8 +255,11 @@ class DepthModel(nn.Module):
         elif self.backend == 'psf_corr':
             from psf_corr import PSFCorr
             self.psf_corr = PSFCorr(c)
+        elif self.backend == 'psf_dpt':
+            from psf_dpt import PSFDPT
+            self.psf_dpt = PSFDPT(c)
         else:
-            raise ValueError("depth_backend must be 'da', 'yolo', 'psf_lite' or 'psf_corr'")
+            raise ValueError("depth_backend must be 'da', 'yolo', 'psf_lite', 'psf_corr' or 'psf_dpt'")
         memory_key = f'checkpoint_{self.backend}_activations'
         mode = c.get(memory_key, False)
         if mode != 'auto' and type(mode) is not bool:
@@ -277,6 +286,8 @@ class DepthModel(nn.Module):
                 self.coord_embed = nn.Conv2d(2, c.get('psf_lite_width', 16), 1, bias=False)
             elif self.backend == 'psf_corr':
                 self.coord_embed = nn.Conv2d(2, 2*c.get('psf_corr_width', 16), 1, bias=False)
+            elif self.backend == 'psf_dpt':
+                self.coord_embed = nn.Conv2d(2, 2*c.get('psf_dpt_width', 32), 1, bias=False)
             else:
                 self.coord_embed = nn.Conv2d(2, 3, 1, bias=False)
             nn.init.zeros_(self.coord_embed.weight)
@@ -293,7 +304,7 @@ class DepthModel(nn.Module):
     def encoder_decoder(self):
         if self.backend == 'da':
             return self.da.pretrained, self.da.depth_head
-        if self.backend in ('psf_lite', 'psf_corr'):
+        if self.backend in ('psf_lite', 'psf_corr', 'psf_dpt'):
             predictor = getattr(self, self.backend)
             return predictor.encoder, predictor.decoder
         split = len(self.yolo.yaml['backbone'])
@@ -327,9 +338,9 @@ class DepthModel(nn.Module):
         if self.backend == 'psf_lite':
             position = None if xy is None else self.coord_embed(F.avg_pool2d(xy, 2, ceil_mode=True))
             return self.psf_lite(parts, position)
-        if self.backend == 'psf_corr':
+        if self.backend in ('psf_corr', 'psf_dpt'):
             position = None if xy is None else self.coord_embed(F.avg_pool2d(xy, 4, ceil_mode=True))
-            return self.psf_corr(parts, position, overview=overview, return_aux=return_aux)
+            return getattr(self, self.backend)(parts, position, overview=overview, return_aux=return_aux)
         pad = (0, -w % 14, 0, -h % 14)
         x = model_input(F.pad(parts, pad))
         tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)
@@ -351,7 +362,7 @@ class DepthModel(nn.Module):
         coords = None
         if self.coord_embed is not None:
             coords = sensor_coordinates(overview.shape, frame_hw, origin_yx, overview.device)
-        options = {'overview': True} if self.backend == 'psf_corr' else {}
+        options = {'overview': True} if self.backend in ('psf_corr', 'psf_dpt') else {}
         if self.checkpoint_activations and self.training and torch.is_grad_enabled():
             return checkpoint(self.predict_parts, overview[None], coords, sensor_hw, use_reentrant=False, **options)[0]
         return self.predict_parts(overview[None], coords, sensor_hw, **options)[0]
@@ -371,8 +382,8 @@ class DepthModel(nn.Module):
             y = torch.arange(h, device=parts.device)[None, :, None] + start[:, 0, None, None]
             x = torch.arange(w, device=parts.device)[None, None, :] + start[:, 1, None, None]
             coords = torch.stack(torch.broadcast_tensors(y, x), dim=-1)
-        if return_aux and self.backend != 'psf_corr':
-            raise ValueError("return_aux requires depth_backend='psf_corr'")
+        if return_aux and self.backend not in ('psf_corr', 'psf_dpt'):
+            raise ValueError("return_aux requires depth_backend='psf_corr' or 'psf_dpt'")
         options = {'return_aux': True} if return_aux else {}
         if self.checkpoint_activations and self.training and torch.is_grad_enabled():
             depth = checkpoint(self.predict_parts, parts, coords, sensor_hw, use_reentrant=False, **options)

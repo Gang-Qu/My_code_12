@@ -12,7 +12,7 @@ from tile_training import overlap_loss
 from train import add_corr_terms, optimizer_for
 
 
-BACKENDS = ('psf_lite', 'psf_corr', 'da', 'yolo')
+BACKENDS = ('psf_lite', 'psf_corr', 'psf_dpt', 'da', 'yolo')
 CUDA_WARMUP, CUDA_STEPS = 5, 20
 CPU_WARMUP, CPU_STEPS = 1, 3
 
@@ -45,12 +45,12 @@ def benchmark(backend, device):
         t = perf_counter()
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=dtype, enabled=amp):
-            if backend == 'psf_corr':
+            if backend in ('psf_corr', 'psf_dpt'):
                 pred, aux = net.forward_tiles(y, starts, shape, return_aux=True)
             else:
                 pred = net.forward_tiles(y, starts, shape)
         terms = loss_terms(pred, gt, valid, c)
-        if backend == 'psf_corr':
+        if backend in ('psf_corr', 'psf_dpt'):
             add_corr_terms(terms, pred, gt, valid, aux, c)
         loss = terms['loss'] + c['overlap_loss_weight'] * overlap_loss(pred, valid, starts)
         scaler.scale(loss).backward()

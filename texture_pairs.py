@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from data import paired_files, read_array, read_pair
+from data import clip_training_depth, paired_files, read_array, read_pair
 from settings import tiled
 from tile_input import is_mapped_frame, mapped_training_frame
 
@@ -57,8 +57,8 @@ def prepare_texture_pairs(rows, pairs, c):
     return alternate
 
 
-def _depth_mask(row, frame, meta, regions, c):
-    """Resolve differing masks only: an invalid measurement need not imply different geometry."""
+def _depth_samples(row, frame, meta, regions, c):
+    """Recover the metric values before clipping or measurement masking."""
     if frame is not None and is_mapped_frame(frame):
         raw = frame[1].values
     else:
@@ -68,7 +68,10 @@ def _depth_mask(row, frame, meta, regions, c):
     z = np.stack([raw[r] for r in regions]).astype(np.float32, copy=False)
     if c['depth_scale'] != 1.:
         z *= c['depth_scale']
-    return np.isfinite(z) & (z > 0) & (z >= c['depth_min']) & (z <= c['depth_max'])
+    good = np.isfinite(z) & (z > 0)
+    if not clip_training_depth(c):
+        good &= (z >= c['depth_min']) & (z <= c['depth_max'])
+    return z, good
 
 
 def read_texture_tiles(row, c, measurement, gt, valid, meta):
@@ -80,7 +83,7 @@ def read_texture_tiles(row, c, measurement, gt, valid, meta):
     other = row['texture_pair']
     frame = mapped_training_frame(other, c) if c.get('tile_mmap') else None
     if frame is None:
-        frame = read_pair(other['image'], other['depth'], c, training=True)
+        frame = read_pair(other['image'], other['depth'], c, training=True, for_optimization=True)
     y, z, mask, info = frame
     for key in ('sensor_hw', 'sensor_origin_yx', 'hw'):
         if tuple(info[key]) != tuple(meta[key]):
@@ -97,12 +100,16 @@ def read_texture_tiles(row, c, measurement, gt, valid, meta):
             raise ValueError(f'{other["image"]}: window at {(py, px)} outside paired ROI')
         regions.append(np.s_[r:r+h, s:s+w])
     pixels, depths, usable = (np.stack([plane[r] for r in regions]) for plane in (y, z, mask))
-    if not np.array_equal(valid, usable):
-        primary_mask = _depth_mask(row, meta.get('source_frame'), meta, regions, c)
-        other_mask = _depth_mask(other, frame, info, regions, c)
+    joint = valid & usable
+    # Two distinct far depths (e.g. 12 and 20 m) can both train as 9 m.
+    # Compare the original pixel values when a shared endpoint can hide a mismatch.
+    check_bounds = (clip_training_depth(c) and Path(row['depth']) != Path(other['depth'])
+                    and np.any(joint & ((gt == c['depth_min']) | (gt == c['depth_max']))))
+    if check_bounds or not np.array_equal(valid, usable):
+        gt, primary_mask = _depth_samples(row, meta.get('source_frame'), meta, regions, c)
+        depths, other_mask = _depth_samples(other, frame, info, regions, c)
         if not np.array_equal(primary_mask, other_mask):
             raise ValueError(f'{other["depth"]}: texture pair depth validity differs from {row["depth"]}')
-    joint = valid & usable
     if not joint.any():
         raise ValueError(f'{other["image"]}: no jointly valid pixels for paired textures')
     mismatch = joint & (depths != gt)

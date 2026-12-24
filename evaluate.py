@@ -14,10 +14,34 @@ from sampling import gather
 
 def evaluate(net, c, pairs, folder, device, epoch, skipped_frames=(), export_images=True, *, split='test'):
     train = split == 'train'
-    frames = ((image, label, read_pair(image, label, c, training=train)) for image, label in pairs)
-    return evaluate_frames(net, c, frames, folder, device, epoch, skipped_frames=skipped_frames,
+    def frames():
+        for image, label in pairs:
+            if not train and c.get('report_test_endpoints', False):
+                endpoints = {}
+                frame = read_pair(image, label, c, endpoint_masks=endpoints)
+                frame[3]['_endpoints'] = endpoints.pop('tags')
+            else:
+                frame = read_pair(image, label, c, training=train)
+            yield image, label, frame
+    return evaluate_frames(net, c, frames(), folder, device, epoch, skipped_frames=skipped_frames,
                            export_images=export_images and not train, split=split,
                            progress_total=len(pairs) if train else None)
+
+
+def endpoint_errors(pred, tags, c):
+    """Accumulate distances to the simulated endpoints, never to unknown out-of-range depths."""
+    sums = np.zeros((2, 2), np.float64)
+    for row, tag, z in ((0, -1, c['depth_min']), (1, 1, c['depth_max'])):
+        v = pred[tags == tag]
+        sums[row] = v.size, np.abs(v - np.float32(z)).sum(dtype=np.float64)
+    return sums
+
+
+def endpoint_report(sums, c):
+    result = {}
+    for name, (n, total), z in zip(('below', 'above'), sums, (c['depth_min'], c['depth_max'])):
+        result[name] = dict(pixels=int(n), endpoint_m=z, mae_to_endpoint_m=float(total/n) if n else None)
+    return result
 
 
 def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
@@ -29,6 +53,7 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
     threshold = train_depth_threshold(c)
     net.eval()
     stats = EpochStats(c)
+    endpoints = None
     rows = []
     skipped = list(skipped_frames)
     folder.mkdir(parents=True, exist_ok=True)
@@ -43,6 +68,7 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
                   end='\n' if n == progress_total else '\r', flush=True)
 
     for i, (image, label, (y, gt, valid, meta)) in enumerate(frames):
+        tags = meta.pop('_endpoints', None)
         if train_population is None and not keep_training_frame(meta, threshold):
             skipped.append(str(label))
             progress(i+1)
@@ -58,6 +84,13 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
             pred = reconstruct(net, y, c, device)
         inferred = perf_counter()
         rows.append(dict(source=image.name, **stats.update(pred[None], gt[None], valid[None])))
+        if tags is not None:
+            if endpoints is None:
+                endpoints = np.zeros((2, 2), np.float64)
+            sums = endpoint_errors(pred, tags, c)
+            endpoints += sums
+            rows[-1]['out_of_range'] = endpoint_report(sums, c)
+            del tags
         if 'tile_consistency' in meta:
             rows[-1]['tile_consistency'] = meta['tile_consistency']
         if 'pixel_counts' in meta:
@@ -84,6 +117,8 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
                                   min_depth_in_range_percent=threshold, retained_frames=len(rows),
                                   total_frames=len(rows) + len(skipped), bin_width_m=.1, relative_error_limit=.03,
                                   rule='abs(pred-gt)/gt <= 0.03', config=c))
+    if endpoints is not None:
+        result['out_of_range'] = endpoint_report(endpoints, c)
     if train_population is not None:
         result['evaluation'].update(eligible_train_frames=train_population,
                                     fixed_subset=len(rows) < train_population)
@@ -99,6 +134,7 @@ def standalone(settings):
     folder = Path(settings['output']) / ('evaluation_train' if training else 'evaluation')
     net, config, label = inference_model(settings, folder / 'weight_load.json')
     config.update(strict_inference_weights=settings['strict_inference_weights'],
+                  report_test_endpoints=settings.get('report_test_endpoints', True),
                   min_train_depth_percent=train_depth_threshold(settings),
                   test_save_npz=settings.get('test_save_npz', True), standalone_eval_split=split,
                   **inference_options(settings))
