@@ -113,7 +113,7 @@ class DPTHead(nn.Module):
             nn.Sigmoid()
         )
     
-    def forward(self, out_features, patch_h, patch_w):
+    def forward(self, out_features, patch_h, patch_w, *, return_features=False):
         out = []
         for i, x in enumerate(out_features):
             if self.use_clstoken:
@@ -142,11 +142,11 @@ class DPTHead(nn.Module):
         path_2 = self.scratch.refinenet2(path_3, layer_2_rn, size=layer_1_rn.shape[2:])
         path_1 = self.scratch.refinenet1(path_2, layer_1_rn)
         
-        out = self.scratch.output_conv1(path_1)
-        out = F.interpolate(out, (int(patch_h * 14), int(patch_w * 14)), mode="bilinear", align_corners=True)
+        dense = self.scratch.output_conv1(path_1)
+        out = F.interpolate(dense, (int(patch_h * 14), int(patch_w * 14)), mode="bilinear", align_corners=True)
         out = self.scratch.output_conv2(out)
-        
-        return out
+
+        return (out, dense) if return_features else out
 
 
 class DepthAnythingV2(nn.Module):
@@ -178,16 +178,24 @@ class DepthAnythingV2(nn.Module):
         if max_depth is None:
             self.depth_head.scratch.output_conv2[-1] = nn.ReLU()
 
-    def forward(self, x, coord_tokens=None):
+    def forward(self, x, coord_tokens=None, *, return_features=False):
+        """Optionally expose the attached decoder map before the final 14/8 resize.
+
+        For a padded input [B, 3, 14h, 14w], return depth [B, 14h, 14w]
+        and features [B, C, 8h, 8w]. C is 32 for the ViT-S configuration.
+        """
         patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
         
         features = self.pretrained.get_intermediate_layers(x, self.intermediate_layer_idx[self.encoder], return_class_token=True, coord_tokens=coord_tokens)
         
-        depth = self.depth_head(features, patch_h, patch_w)
+        depth = self.depth_head(features, patch_h, patch_w, return_features=return_features)
+        if return_features:
+            depth, dense = depth
         if self.max_depth is not None:
             depth = depth * self.max_depth
         
-        return depth.squeeze(1)
+        depth = depth.squeeze(1)
+        return (depth, dense) if return_features else depth
     
     @torch.no_grad()
     def infer_image(self, raw_image, input_size=518):

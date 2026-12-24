@@ -150,7 +150,7 @@ def center_region(source_hw, resized_hw, c):
 def apply_sensor_crop(meta, sensor_meta, *, require_full=False):
     """Keep the file-relative crop and record its absolute sensor position separately."""
     if meta['source_hw'] != meta['resized_hw']:
-        raise ValueError('Native tiles require expected_hw=None. Resizing changes the PSF scale.')
+        raise ValueError('Native sensor coordinates require expected_hw=None. Resizing changes the PSF scale.')
     origin = [a+b for a, b in zip(sensor_meta['sensor_origin_yx'], meta['crop_origin_yx'])]
     hw = sensor_meta['sensor_hw']
     if require_full and (any(origin) or tuple(meta['hw']) != tuple(hw)):
@@ -219,8 +219,9 @@ def clip_training_depth(c):
     policy = c.get('train_depth_policy', 'ignore')
     if policy not in ('ignore', 'clip'):
         raise ValueError("train_depth_policy must be 'ignore' or 'clip'")
-    if policy == 'clip' and (not tiled(c) or c.get('training_input') != 'raw'):
-        raise ValueError("train_depth_policy='clip' requires spatial_mode='tiles', training_input='raw'")
+    if policy == 'clip' and c.get('training_input') != 'raw':
+        raise ValueError("train_depth_policy='clip' requires training_input='raw'. "
+                         "Prepared data no longer contains original out-of-range depths.")
     return policy == 'clip'
 
 
@@ -238,7 +239,8 @@ def read_pair(image, depth, c, training=False, audit=None, *, for_optimization=F
     Only the optimizer may additionally supervise positive out-of-range depths.
     """
     clip = training and for_optimization and clip_training_depth(c)
-    sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
+    sensor_coordinates = tiled(c) or c.get('phase_arch') == 'fusion' or c.get('phase_require_full_sensor')
+    sensor_meta = {} if sensor_coordinates else None
     y, valid = measurement(image, c, sensor_meta=sensor_meta, check_depth_range=clip)
     source_hw = y.shape
     z = read_array(depth).astype(np.float32, copy=False)

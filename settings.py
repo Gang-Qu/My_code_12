@@ -26,11 +26,15 @@ SETTINGS = dict(
     center_crop_hw=None,  # None 全视场，指定 [H,W] 则只处理中心区域
     resize_before_inference_crop=False,  # test/real: center crop native input by default
     phase_grid_xy=[8, 8],  # 仅 phase 使用，[横向,纵向]。3672×5496 → 64 张 459×687
+    phase_arch='legacy',  # 'fusion' 在原始传感器上融合 DA 特征和散斑，'legacy' 保留已有模型
+    phase_feature_channels=4, phase_fusion_width=24,  # DPT 回填通道、1/4 分辨率融合通道
+    phase_use_corr=True,  # 复用 psf_corr_lags 与 psf_noise_floor，False 仅保留局部高频与 DA
+    lr_phase_fusion=1e-3, phase_aux_weight=.1,  # 新分支独立学习率，回填粗深度辅助 L1 权重
     training_input='raw',  # tiles 使用 raw。phase 也可选 prepared
     phase_mask_mode='fixed', phase_mask_seed=41,  # fixed 固定随机互补，regular 等间距，learned 学习互换
-    phase_refine_rows=256,  # 开启 use_refiner 时分条计算整图残差，0 一次计算全图
+    phase_refine_rows=256,  # fusion 或旧 use_refiner 分条行数，fusion 要求 4 的倍数，0 整图
     mask_tile_hw=[16, 16],  # in grid cells; learned switches shared across frames
-    lr_mask=1e-3,
+    lr_mask=1e-3,  # 仅 legacy learned 有效。设 0 固定现有开关，跳过代理梯度
     save_sampling_preview=False,  # phase 额外导出首帧子图和逐点坐标，整图结果独立保存
 
     black_level=0., white_level=None, gain=1., input_encoding='linear',
@@ -42,7 +46,7 @@ SETTINGS = dict(
     min_train_depth_percent=80.,  # train and test: minimum percent of crop pixels with in-range GT (inclusive)
     dataset_audit=False,  # True generates the full pre-training depth-range report
     depth_scale=1., depth_min=.6, depth_max=9.,
-    train_depth_policy='ignore',  # 'clip' 将有限正越界训练标签夹到边界。仅 raw tiles，评价始终用量程内真值
+    train_depth_policy='ignore',  # 'clip' 将有限正越界训练标签夹到边界。仅 raw，评价始终用量程内真值
     report_test_endpoints=True,  # 测试集另报越界点到量程端点的偏差，不计入 MAE / delta / 3%
     depth_backend='da',  # 'da'、'yolo'、'psf_lite'、'psf_corr' 或 'psf_dpt'
     psf_dpt_width=32, lr_psf_dpt=3e-4, freeze_psf_dpt=False,
@@ -72,7 +76,7 @@ SETTINGS = dict(
     da_weight_priority=True,  # with both files, official DA overrides checkpoint DA
     strict_weight_load=False,  # training: copy tensors with matching names and shapes
     strict_inference_weights=True,  # standalone evaluation/real: set False to allow partial replay
-    use_coordinate_prior=True, use_refiner=False,  # tiles 注入全传感器绝对坐标，初始权重为零
+    use_coordinate_prior=True, use_refiner=False,  # tiles、phase fusion 使用全传感器坐标。fusion 自带修复头
     freeze_encoder=False, freeze_da=False, attention_backend='sdpa',
     device='cuda', batch_size=2, inference_batch_size=1, epochs=20,  # tiles 每批窗口数，phase 每次并行子图数
     inference_precision='float32',  # 'float16' / 'bfloat16' enable CUDA autocast for reconstruction
@@ -111,6 +115,12 @@ def tiled(c):
 def validate_spatial(c, *, training=False):
     from global_depth import validate_global
     validate_global(c, training=training)
+    arch = c.get('phase_arch', 'legacy')
+    if arch not in ('legacy', 'fusion'):
+        raise ValueError("phase_arch must be 'legacy' or 'fusion'")
+    if arch == 'fusion':
+        from phase_fusion import validate_fusion
+        validate_fusion(c)
     if type(c.get('report_test_endpoints', False)) is not bool:
         raise ValueError('report_test_endpoints must be True or False')
     if training:

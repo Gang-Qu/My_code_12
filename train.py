@@ -46,8 +46,10 @@ def optimizer_for(net, c):
                 groups.append(dict(params=params, lr=rate if lite else lr))
     if net.calibration is not None:
         groups.append(dict(params=net.calibration.parameters(), lr=c['lr_calibration'], weight_decay=0.))
+    if getattr(net, 'phase_fusion', None) is not None:
+        groups.append(dict(params=net.phase_fusion.parameters(), lr=c.get('lr_phase_fusion', 1e-3)))
     if net.mask is not None:
-        params = list(net.mask.parameters())
+        params = [p for p in net.mask.parameters() if p.requires_grad]
         if params:
             groups.append(dict(params=params, lr=c['lr_mask'], weight_decay=0.))
     if not groups:
@@ -329,10 +331,11 @@ def preview_training_frame(net, c, device, folder, epoch, step, row, frame):
     save_result(folder, name, y, depth, meta, c, gt, save_arrays=False)
     summary = dict(epoch=epoch, step=step, source=source.name, preview=name+'.png', hw=list(y.shape),
                    supervised_fraction=float(valid.mean()), pixel_counts=meta.get('pixel_counts'))
-    if tiled(c):
+    if c.get('training_input') == 'raw':
         summary.update(train_depth_policy=c.get('train_depth_policy', 'ignore'),
                        train_supervised_pixels=int(valid.sum()),
                        train_clipped_pixels=meta.get('train_clipped_pixels', 0))
+    if tiled(c):
         summary.update(window_origins_yx=frame[3]['window_origins_yx'],
                        window_supervised_fractions=frame[2].mean(axis=(1, 2)).tolist())
     with (folder/'previews.jsonl').open('a', encoding='utf8') as stream:
@@ -548,6 +551,13 @@ def train(c):
         print(f"[psf_lite] width={c.get('psf_lite_width', 16)} "
               f"contrast_gain={net.psf_lite.contrast_gain}", flush=True)
     use_aux = net.backend in ('psf_corr', 'psf_dpt')
+    fusion = getattr(net, 'phase_fusion', None) is not None
+    if fusion:
+        print(f"[phase fusion] DPT={net.phase_fusion.features} width={net.phase_fusion.width} "
+              f"correlation={net.phase_fusion.bank is not None} sensor_xy={net.coord_embed is not None} "
+              f"stripe_rows={net.phase_refine_rows} halo={net.phase_fusion.halo} "
+              f"aux_weight={c.get('phase_aux_weight', .1)} train_depth_policy={c.get('train_depth_policy','ignore')}",
+              flush=True)
     if use_aux:
         predictor = getattr(net, net.backend)
         bank = predictor.encoder.bank
@@ -571,6 +581,7 @@ def train(c):
         pending = attempts = 0
         before_epoch = completed_updates
         grad_stats = torch.zeros(3, device=device)
+        old_switches = [m.logits.detach()>0 for m in net.mask.stages] if net.mask is not None else []
 
         def finish_update(count):
             norm = update_weights(net, opt, scaler, amp, count, accum)
@@ -655,6 +666,10 @@ def train(c):
                         origin = meta['sensor_origin_yx']
                         coarse = net.forward_global(overview, meta['hw'], origin, meta['sensor_hw'])
                         pred = fuse_depth(pred, coarse, meta['hw'], origin, starts, c)
+                elif fusion:
+                    pred, phase_base = net.forward_frame(y, c['batch_size'], return_aux=True,
+                                                         sensor_origin_yx=meta['sensor_origin_yx'],
+                                                         sensor_hw=meta['sensor_hw'])
                 elif sample_online:
                     pred = net.forward_frame(y, c['batch_size'])
                 else:
@@ -679,6 +694,11 @@ def train(c):
                     terms['loss'] = terms['loss'] + weight * terms['overlap_l1']
             else:
                 terms = loss_terms(pred[None], gt[None], valid[None], c)
+                if fusion:
+                    coarse_l1 = (phase_base - gt).abs().masked_fill(~valid, 0.).sum() / valid.sum()
+                    terms['phase_base_l1'] = coarse_l1
+                    terms['loss'] = terms['loss'] + c.get('phase_aux_weight', .1)*coarse_l1
+                    terms['phase_correction_mae_m'] = (pred.detach()-phase_base.detach()).abs().mean()
             for name, value in terms.items():
                 sums[name] = sums.get(name, 0.) + value.detach()
             if timer:
@@ -717,6 +737,10 @@ def train(c):
                               prefetch=c.get('train_prefetch', False), seconds=timer.times,
                               total_s=sum(timer.times.values()))
                 record[f'freeze_{net.backend}'] = net.freeze_depth
+                if not native:
+                    record.update(spatial_mode='phase', phase_arch=c.get('phase_arch', 'legacy'))
+                    if fusion:
+                        record.update(sensor_hw=meta['sensor_hw'], sensor_origin_yx=meta['sensor_origin_yx'])
                 if native:
                     # Worker crop time can overlap both the previous update and
                     # read_wait. Only the observed main-thread wait counts here.
@@ -780,6 +804,22 @@ def train(c):
                            **{key: value.item()/step for key, value in sums.items()})
             with (run / 'tile_training.jsonl').open('a', encoding='utf8') as stream:
                 stream.write(json.dumps(summary, allow_nan=False) + '\n')
+        else:
+            norm_sum, clipped, nonfinite = grad_stats.tolist()
+            phase_log = dict(epoch=epoch, updates=step, optimizer_steps=completed,
+                             optimizer_skipped=attempts-completed, phase_arch=c.get('phase_arch', 'legacy'),
+                             phase_grid_xy=net.grid_xy, phase_mask_mode=net.mask_mode,
+                             train_depth_policy=c.get('train_depth_policy', 'ignore'),
+                             lr=[g['lr'] for g in opt.param_groups], nonfinite_grad_norms=int(nonfinite),
+                             mean_grad_norm_before_clip=norm_sum/(attempts-nonfinite) if attempts>nonfinite else None,
+                             grad_clipped_fraction=clipped/(attempts-nonfinite) if attempts>nonfinite else None,
+                             **{k: v.item()/step for k, v in sums.items()})
+            if old_switches:
+                changed = [(m.logits.detach()>0) != old for m, old in zip(net.mask.stages, old_switches)]
+                phase_log['mask_switch_change_fraction'] = float(
+                    sum(v.sum() for v in changed) / sum(v.numel() for v in changed))
+            with (run/'phase_training.jsonl').open('a', encoding='utf8') as stream:
+                stream.write(json.dumps(phase_log, allow_nan=False) + '\n')
         # The existing scalar read also waits for the final GPU update.
         mean_loss = sums['loss'].item()/step
         seconds['training'] = perf_counter() - began - seconds['preview']

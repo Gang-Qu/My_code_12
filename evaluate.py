@@ -78,6 +78,13 @@ def evaluate_frames(net, c, frames, folder, device, epoch, *, skipped_frames=(),
         show_mask = not tiled(c) and export_images and not rows and c.get('save_sampling_preview', False)
         if tiled(c):
             pred = reconstruct(net, y, c, device, meta=meta)
+        elif c.get('phase_arch') == 'fusion':
+            output = reconstruct(net, y, c, device, return_coords=show_mask, meta=meta)
+            if show_mask:
+                pred, coords = output
+            else:
+                pred = output
+            del output
         elif show_mask:
             pred, coords = reconstruct(net, y, c, device, return_coords=True)
         else:

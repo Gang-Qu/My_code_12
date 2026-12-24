@@ -172,10 +172,22 @@ def load_training_weights(net, c):
             if backend == 'da' and mode == 'metric' and saved.get('metric_max_depth') != c['metric_max_depth']:
                 differences.append('metric_max_depth')
             skip_prefixes = ('coord_embed.',) if other_backend else ()
-            if (tiled(saved) != tiled(c) and saved.get('use_coordinate_prior')
+            old_sensor = tiled(saved) or saved.get('phase_arch') == 'fusion'
+            new_sensor = tiled(c) or c.get('phase_arch') == 'fusion'
+            if (old_sensor != new_sensor and saved.get('use_coordinate_prior')
                     and c.get('use_coordinate_prior')):
                 differences.append('coordinate prior (sensor vs crop coordinates)')
                 skip_prefixes += ('coord_embed.',)
+            if c.get('phase_arch') == 'fusion' and saved.get('phase_arch') == 'fusion':
+                keys = dict(phase_feature_channels=4, phase_fusion_width=24, phase_use_corr=True,
+                            use_coordinate_prior=True, psf_noise_floor=.01)
+                if c.get('phase_use_corr', True):
+                    keys['psf_corr_lags'] = [2, 3, 5, 7]
+                changed = [k for k, v in keys.items() if saved.get(k, v) != c.get(k, v)]
+                if changed:
+                    differences.append('fusion settings: ' + ', '.join(changed))
+                    print(f'[weights] 融合配置变化 {changed}，跳过 phase_fusion.*，重新训练该分支。', flush=True)
+                    skip_prefixes += ('phase_fusion.',)
             if c['phase_mask_mode'] == 'learned' and (
                 state.get('rule') != LEARNED_RULE or any(
                     saved.get(k) != c[k] for k in ('phase_mask_seed', 'phase_grid_xy', 'mask_tile_hw')
@@ -278,6 +290,9 @@ class DepthModel(nn.Module):
             raise ValueError("phase_mask_mode must be 'regular', 'fixed' or 'learned'")
         self.mask = (LearnedMask(self.grid_xy, c['mask_tile_hw'], self.mask_seed)
                      if self.mask_mode == 'learned' else None)
+        if self.mask is not None and c.get('lr_mask') == 0:
+            # Do not let a disabled surrogate gradient affect joint gradient clipping.
+            self.mask.requires_grad_(False)
         self.coord_embed = None
         if c['use_coordinate_prior']:
             if self.backend == 'da':
@@ -292,6 +307,11 @@ class DepthModel(nn.Module):
                 self.coord_embed = nn.Conv2d(2, 3, 1, bias=False)
             nn.init.zeros_(self.coord_embed.weight)
         self.refiner = FrameRefiner('measurement') if c['use_refiner'] else None
+        self.phase_fusion = None
+        if c.get('phase_arch') == 'fusion':
+            from phase_fusion import PhaseFusion, validate_fusion
+            validate_fusion(c)
+            self.phase_fusion = PhaseFusion(c, self.da.depth_head.scratch.output_conv1.out_channels)
         self.freeze_depth = c.get(f'freeze_{self.backend}', False)
         self.freeze_encoder = c['freeze_encoder']
         getattr(self, self.backend).requires_grad_(not self.freeze_depth)
@@ -325,12 +345,16 @@ class DepthModel(nn.Module):
                         layer.eval()
         return self
 
-    def predict_parts(self, parts, coords, hw, *, overview=False, return_aux=False):
+    def predict_parts(self, parts, coords, hw, *, overview=False, return_aux=False,
+                      with_features=False, sensor_origin_yx=(0, 0)):
         h, w = parts.shape[-2:]
         xy = None
         if self.coord_embed is not None:
             scale = parts.new_tensor([max(hw[0]-1, 1), max(hw[1]-1, 1)])
-            xy = (2 * coords.float() / scale - 1).masked_fill(coords < 0, 0)
+            physical = coords.float()
+            if tuple(sensor_origin_yx) != (0, 0):
+                physical = physical + physical.new_tensor(sensor_origin_yx)
+            xy = (2 * physical / scale - 1).masked_fill(coords < 0, 0)
             xy = xy.permute(0, 3, 1, 2)
         if self.backend == 'yolo':
             return _yolo_adapter().predict_yolo(
@@ -344,6 +368,12 @@ class DepthModel(nn.Module):
         pad = (0, -w % 14, 0, -h % 14)
         x = model_input(F.pad(parts, pad))
         tokens = None if xy is None else self.coord_embed(F.pad(xy, pad)).flatten(2).transpose(1, 2)
+        if with_features:
+            depth, dense = self.da(x, coord_tokens=tokens, return_features=True)
+            value = depth[:, :h, :w].float()
+            if self.calibration is not None:
+                value = self.calibration(value)
+            return value, self.phase_fusion.project(dense, x.shape[-2:], (h, w))
         depth = self.da(x, coord_tokens=tokens)[:, :h, :w].float()
         return self.calibration(depth) if self.calibration is not None else depth
 
@@ -416,14 +446,55 @@ class DepthModel(nn.Module):
         base = self._base_coords(hw, device)
         return self.mask.route(base) if self.mask is not None else base
 
-    def forward_frame(self, frame, chunk=1, return_coords=False):
+    def _fusion_frame(self, frame, chunk, coords, origin, sensor):
+        from phase_fusion import check_origin
+        check_origin(frame.shape, origin, sensor)
+        linear = self._base_linear
+        flat = frame.reshape(-1)
+        if linear.numel() > flat.numel():
+            flat = F.pad(flat, (0, linear.numel()-flat.numel()))
+        parts = flat.index_select(0, linear).view(coords.shape[:-1])
+        depths, maps = [], []
+        options = dict(with_features=True, sensor_origin_yx=origin)
+        for y, pos in zip(parts.split(chunk), coords.split(chunk)):
+            if self.checkpoint_activations and self.training and torch.is_grad_enabled():
+                d, f = checkpoint(self.predict_parts, y, pos, sensor, use_reentrant=False, **options)
+            else:
+                d, f = self.predict_parts(y, pos, sensor, **options)
+            depths.append(d)
+            maps.append(f)
+        # linear is a bijection even for padded slots. Discard those slots only AFTER scatter.
+        z = torch.cat(depths).reshape(-1)
+        depth = z.new_empty(z.shape).scatter_(0, linear, z)[:frame.numel()].view_as(frame)
+        channels = self.phase_fusion.features
+        f = torch.cat(maps).view(-1, channels)
+        positions = linear[:, None].expand(-1, channels)
+        restored = f.new_empty(f.shape).scatter_(0, positions, f)[:frame.numel()]
+        del maps, f, depths, z
+        result = self.phase_fusion(depth, frame, restored.view(*frame.shape, channels),
+                                   origin, sensor, self.phase_refine_rows, self.checkpoint_activations)
+        return result, depth
+
+    def forward_frame(self, frame, chunk=1, return_coords=False, *, sensor_origin_yx=(0, 0),
+                      sensor_hw=None, return_aux=False):
         if frame.ndim != 2 or type(chunk) is not int or chunk < 1:
             raise ValueError('phase requires a single [H,W] frame and positive integer subimage batch size')
         hw = frame.shape
         base = self._base_coords(hw, frame.device)
+        if self.phase_fusion is not None:
+            if return_aux and return_coords:
+                raise ValueError('Request phase auxiliary depth or sampling coordinates separately')
+            result, coarse = self._fusion_frame(frame, chunk, base, sensor_origin_yx,
+                                                hw if sensor_hw is None else sensor_hw)
+            if return_aux:
+                return result, coarse
+            return (result, base) if return_coords else result
+        if return_aux:
+            raise ValueError("return_aux in forward_frame requires phase_arch='fusion'")
         # Training differentiates both the split and its inverse. Deployment needs
         # only the final integer coordinates: a single gather and inverse scatter.
-        train_mask = self.mask is not None and self.training and torch.is_grad_enabled()
+        train_mask = (self.mask is not None and self.training and torch.is_grad_enabled()
+                      and any(p.requires_grad for p in self.mask.parameters()))
         need_routed_coords = not train_mask or return_coords or self.coord_embed is not None
         coords = self.mask.route(base) if self.mask is not None and need_routed_coords else base
         scatter_coords = base if train_mask else coords
@@ -452,6 +523,8 @@ class DepthModel(nn.Module):
 
     def forward(self, parts, coords, hw, chunk=1):
         """Compatibility with prepared, fixed partitions."""
+        if self.phase_fusion is not None:
+            raise ValueError("phase_arch='fusion' requires forward_frame on a raw measurement")
         if self.mask is not None:
             raise ValueError('Learnable masks require forward_frame on the raw image')
         pred = self._predict_all_parts(parts, coords, hw, chunk)

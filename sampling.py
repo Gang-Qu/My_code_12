@@ -174,7 +174,8 @@ class LearnedMask(torch.nn.Module):
         stages = reversed(self.stages) if inverse else self.stages
         count, h, w = values.shape[:3]
         th, tw = self.tile_hw
-        if self.stages and not self.training and not torch.is_grad_enabled() and (h > th or w > tw):
+        integer_map = not values.is_floating_point()
+        if self.stages and (integer_map or not torch.is_grad_enabled()) and (h > th or w > tw):
             # Each cell uses the switches at (row % th, col % tw). Compose their
             # permutation on one tile, then move the full-size values only once.
             order = torch.arange(count, device=values.device)[:, None, None]

@@ -50,7 +50,14 @@ def reconstruct(net, y, c, device, return_coords=False, *, meta=None):
             sensor = y.shape if meta is None else meta['sensor_hw']
             report = meta if c.get('report_tile_consistency') else None
             return tiled_predict(net, image, c, origin, sensor, diagnostics=report).cpu().numpy()
-        result = net.forward_frame(image, chunk, return_coords=return_coords)
+        options = {}
+        if c.get('phase_arch') == 'fusion':
+            if meta is None and any(c.get(k) is not None for k in
+                                    ('sensor_hw', 'sim_origin_xy', 'real_origin_xy', 'center_crop_hw')):
+                raise ValueError('Pass sensor_origin_yx and sensor_hw in meta for phase fusion crops')
+            if meta is not None:
+                options = dict(sensor_origin_yx=meta['sensor_origin_yx'], sensor_hw=meta['sensor_hw'])
+        result = net.forward_frame(image, chunk, return_coords=return_coords, **options)
     z = result[0] if return_coords else result
     if not z.isfinite().all():
         raise FloatingPointError('Nonfinite full-frame depth')
@@ -80,7 +87,9 @@ def geometry(y, c, meta=None):
     return {'hw': list(y.shape), **(meta or {}),
             'rule': sampling_rule(c),
             'phase_grid_xy': grid, 'phase_plan': phase_plan(y.shape, grid),
-            'coordinate_origin': 'crop top-left, zero-based y,x'}
+            'phase_arch': c.get('phase_arch', 'legacy'),
+            'coordinate_origin': ('sensor top-left, zero-based y,x. Sampling indices relative to ROI.'
+                                  if c.get('phase_arch') == 'fusion' else 'crop top-left, zero-based y,x')}
 
 
 def run_real(net, c, folder, device):
@@ -90,7 +99,8 @@ def run_real(net, c, folder, device):
     reports = []
     for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
         start = perf_counter()
-        sensor_meta = {} if tiled(c) or c.get('phase_require_full_sensor') else None
+        native_coords = tiled(c) or c.get('phase_arch') == 'fusion' or c.get('phase_require_full_sensor')
+        sensor_meta = {} if native_coords else None
         y, valid = measurement(image, c, real=True, sensor_meta=sensor_meta)
         source_hw = y.shape
         if c.get('resize_before_inference_crop', False):
@@ -108,7 +118,8 @@ def run_real(net, c, folder, device):
         print(f"[real] {image.name} linear min/mean/max={y.min():.5g}/{y.mean():.5g}/{y.max():.5g}, "
               f"usable={valid.mean():.2%}", flush=True)
         ready = perf_counter()
-        z = reconstruct(net, y, c, device, meta=meta) if tiled(c) else reconstruct(net, y, c, device)
+        z = (reconstruct(net, y, c, device, meta=meta)
+             if tiled(c) or c.get('phase_arch') == 'fusion' else reconstruct(net, y, c, device))
         inferred = perf_counter()
         save_result(folder, f'{i:04d}_{image.stem}', y, z, geometry(y, c, meta), c, measurement_valid=valid)
         if 'tile_consistency' in meta:
@@ -161,6 +172,9 @@ def load_checkpoint(path, device, *, strict=True, report_path=None):
         torch.random.default_generator.manual_seed(ck['config'].get('seed', 41))
         net = DepthModel(ck['config'], load_pretrained=False)
     report = load_matching_tensors(net, ck['model'], strict=strict, source=str(path))
+    if getattr(net, 'phase_fusion', None) is not None and any(
+            'phase_fusion.' + name not in report['loaded'] for name in net.phase_fusion.state_dict()):
+        raise ValueError(f'{path}: incomplete phase_fusion.* in inference_checkpoint; use a complete fusion model')
     if not report['loaded']:
         raise ValueError(f'{path}: 没有匹配当前模型的权重张量')
     report.update(source=str(Path(path).resolve()), strict_inference_weights=strict)
@@ -179,8 +193,19 @@ def resolve_inference_geometry(net, config, settings):
     if source not in ('auto', 'settings', 'checkpoint'):
         raise ValueError("inference_geometry must be 'auto', 'settings' or 'checkpoint'")
     old_tiles = tiled(config)
+    fusion = config.get('phase_arch') == 'fusion'
+    if source != 'checkpoint' and settings.get('phase_arch') == 'fusion' and not fusion:
+        raise ValueError("This inference_checkpoint has no phase fusion head. Train with phase_arch='fusion' "
+                         "first, or set inference_geometry='checkpoint' to run the saved architecture.")
+    if fusion and source == 'settings':
+        if tiled(settings):
+            raise ValueError("A trained phase fusion model requires spatial_mode='phase'")
+        for key in ('phase_grid_xy', 'phase_mask_mode', 'phase_mask_seed'):
+            if config[key] != settings[key]:
+                raise ValueError(f'{key} conflicts with the trained phase fusion layout. '
+                                 "Use inference_geometry='checkpoint' or keep the trained sampling layout.")
     # Preserve a phase checkpoint if the script was left at the tiles default.
-    current = source == 'settings' or (source == 'auto' and (old_tiles or not tiled(settings)))
+    current = source == 'settings' or (source == 'auto' and not fusion and (old_tiles or not tiled(settings)))
     config.pop('phase_require_full_sensor', None)
     if current:
         if old_tiles != tiled(settings):
@@ -231,6 +256,7 @@ def resolve_inference_geometry(net, config, settings):
     layout = (f"tile_hw={config['tile_hw']} overlap_hw={config['overlap_hw']}" if tiled(config)
               else f"phase_grid_xy={config.get('phase_grid_xy', [4, 2])}")
     print(f"[geometry] {config['inference_geometry']} {sampling_rule(config)} "
+          f"phase_arch={config.get('phase_arch', 'legacy') if not tiled(config) else 'n/a'} "
           f"center_crop_hw={config.get('center_crop_hw')} {layout}", flush=True)
 
 
@@ -254,6 +280,11 @@ def inference_model(settings, report_path):
             config['sim_origin_xy'] = settings.get('sim_origin_xy')
         resolve_inference_geometry(net, config, settings)
         return net, config, Path(path).stem
+    if settings.get('phase_arch') == 'fusion':
+        raise ValueError("phase_arch='fusion' requires inference_checkpoint from a trained fusion model. "
+                         "An official DA .pth alone has no fusion weights.")
+    if not tiled(settings) and settings.get('phase_mask_mode') == 'learned':
+        raise ValueError("phase_mask_mode='learned' needs inference_checkpoint containing learned switches")
     if settings.get('depth_backend') in ('psf_lite', 'psf_corr', 'psf_dpt'):
         raise ValueError(f"{settings['depth_backend']} 无内置权重。请先训练并设置 inference_checkpoint 为保存的 epoch_*.pt。")
     config = dict(settings, checkpoint=None, strict_weight_load=strict)

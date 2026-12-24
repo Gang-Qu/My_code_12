@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import tifffile
 
-from data import keep_training_frame, read_pair
+from data import clip_training_depth, keep_training_frame, read_pair
 from settings import SETTINGS
 from texture_pairs import read_texture_tiles
 from tile_input import mapped_training_frame, tile_read_stats
@@ -75,6 +75,59 @@ class TrainingDepthPolicyTests(unittest.TestCase):
                     np.testing.assert_array_equal(plane[region], expected[region])
             np.testing.assert_array_equal(frame[2].any(axis=1), ref[2].any(axis=1))
         np.testing.assert_array_equal(tifffile.imread(self.row['depth']), self.z)
+
+    def test_phase_raw_clips_only_optimization_labels(self):
+        cfg = dict(self.c, spatial_mode='phase', min_train_depth_percent=30.)
+        with self.assertRaisesRegex(ValueError, "training_input='raw'"):
+            clip_training_depth(dict(cfg, training_input='prepared'))
+        for current in (cfg, dict(cfg, phase_arch='fusion')):
+            with self.subTest(arch=current.get('phase_arch')):
+                self.assertTrue(clip_training_depth(current))
+                batches = list(training_batches([self.row], [0], current, True, True, 30., 1))
+                _, (_, target, valid, info), _ = batches[0]
+                self.assertEqual(info['train_clipped_pixels'], 6)
+                self.assertEqual(info['supervised_pixels'], 9)
+                self.assertEqual(valid.sum(), 15)
+                self.assertFalse(keep_training_frame(info, 40.))
+                np.testing.assert_array_equal(target[0, :5], np.array([.6, .6, 2., 9., 9.], np.float32))
+                for train in (True, False):
+                    _, gt, mask, meta = self.read(current, train=train, opt=False)
+                    self.assertEqual(meta['pixel_counts'], info['pixel_counts'])
+                    self.assertEqual(mask.sum(), 9)
+                    self.assertFalse(gt[:, [0, 4]].any())
+        np.testing.assert_array_equal(tifffile.imread(self.row['depth']), self.z)
+
+    def test_phase_fusion_absolute_sensor_position_after_center_crop(self):
+        cfg = dict(self.c, spatial_mode='phase', phase_arch='fusion')
+        tags = dict(sensor_hw=[31, 51], origin_xy=[11, 7])
+        tifffile.imwrite(self.row['image'], self.y, metadata=dict(units='linear', **tags))
+        for train in (True, False):
+            _, _, _, info = self.read(cfg, train=train)
+            self.assertEqual(info['sensor_hw'], [31, 51])
+            self.assertEqual(info['crop_origin_yx'], [1, 2])
+            self.assertEqual(info['sensor_origin_yx'], [7, 12])
+        with self.assertRaisesRegex(ValueError, 'sim_origin_xy.*conflicts'):
+            self.read(dict(cfg, sim_origin_xy=[12, 7]))
+        tifffile.imwrite(self.row['image'], self.y)
+        manual = dict(cfg, sensor_hw=tags['sensor_hw'], sim_origin_xy=tags['origin_xy'])
+        self.assertEqual(self.read(manual)[3]['sensor_origin_yx'], [7, 12])
+        with self.assertRaisesRegex(ValueError, 'sim_origin_xy'):
+            self.read(dict(manual, sim_origin_xy=None))
+
+    def test_phase_fusion_detector_mask_uses_absolute_coordinates(self):
+        profile = self.root/'profile.json'
+        profile.write_text(json.dumps(dict(scene_camera_black_dn=255, scene_camera_white_dn=65504,
+                                           scene_camera_dn_per_unit=2000, sensor_hw=[31, 51],
+                                           hot_yx=[[7, 12]])))
+        dn = np.full(self.z.shape, 1255, np.uint16)
+        tifffile.imwrite(self.row['image'], dn, metadata=dict(units='DN', origin_xy=[11, 7]))
+        cfg = dict(self.c, spatial_mode='phase', phase_arch='fusion', sim_camera_profile=str(profile))
+        _, z, valid, meta = self.read(cfg)
+        self.assertEqual(meta['sensor_origin_yx'], [7, 12])
+        self.assertFalse(valid[0, 0])
+        self.assertEqual(z[0, 0], 0)
+        self.assertTrue(valid[1, 0])
+        self.assertAlmostEqual(z[1, 0], .6)
 
     def test_optimization_preview_and_training_metrics_use_distinct_targets(self):
         cfg = dict(self.c, min_train_depth_percent=30., train_prefetch=True,
