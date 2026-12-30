@@ -535,6 +535,24 @@ real_each_epoch=True,
 
 ### 光强与坏点
 
+**可选的暗场和平场逐像素校正**。在 [reconstruct_real.py](reconstruct_real.py) 顶部的 `REAL_FLAT` 中设置以下参数。独立实拍、`tiles_region_joint/run_tiles.py` 的实拍分支和 `compare_measurements.py` 共用此设置。保持 `False` 可沿用原有读取方式。
+
+```python
+real_flat_correction=True,
+real_dark_tiff=r"D:\camera\dark.tiff",
+real_flat_tiff=r"D:\camera\white_5cm.tiff",
+real_flat_min_dn=16.,
+real_dark_hot_dn=1000.,
+```
+
+暗场、平场使用同曝光、同增益、同分辨率的整幅单通道 uint16 原始 TIFF。实拍图按传感器坐标先转 float32 计算 `(实拍 − 暗场) / (平场 − 暗场)`，再裁剪和分块。已预裁的场景设置一基 `real_origin_xy=[x,y]`。开启时直接使用比值，跳过 JSON、手动黑电平和增益，不做逐图拉伸或 [0,1] 截断。仿真输入保持原样。标定图建议放在场景目录外。
+
+扣暗场后分母低于 `real_flat_min_dn`、原始读数达白电平或暗场达到 `real_dark_hot_dn` 的像素标为无效。用 3×3 邻域有效值的中位数填补，邻域无有效值时填 0。设 `real_dark_hot_dn=None` 或 `repair_hot_pixels=False` 可关闭暗场热像素阈值。大范围无效时先检查平场照明，避免用填充值做深度判断。
+
+该比值以所选白纸平场为参考。白纸照明不均匀会改变校正结果，尤其是较暗的四角。建议用同一权重和同一批场景分别测试关闭、3 cm 平场和 5 cm 平场。开启后 `compare_measurements.py` 的 `real_flat` 为校正输入，`real_legacy` 为原始量程对照。
+
+**原有 JSON 模式**
+
 实拍和模拟 DN 经过 [camera_input.py](camera_input.py) 转换成线性强度 (D−B)/(G F)。B 是剔除一个最大坏点之后的暗场中位数，G 是每单位光强的 DN 数，F 是同一探测器坐标的经验相对响应。单张近距离白纸图无法把照明与系统通光效率分开，默认 F 为 1。若 JSON 的 `gain_source` 为 `provisional`，当前增益只是调试值，绝对亮度尚未标定。用同场景的独立实拍数据检查匹配程度。
 
 模拟器输出的 `camera_uint16` 会核对原点及标定文件摘要。未经标定的旧图像沿用原始读取规则。无配置文件时可选用 `real_black_dn` 和 `real_dn_per_unit` 成对手动指定标量。标定模式保持 `input_encoding='linear', black_level=0., white_level=None, gain=1.`。亮度大于 1 的有效线性值会保留。

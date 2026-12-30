@@ -111,6 +111,16 @@ class Pipeline(unittest.TestCase):
         # Exact binary linear intensities correspond to the integer DN scene.
         np.testing.assert_allclose(*grids,atol=2e-5,rtol=2e-6)
 
+    def test_flat_corrected_camera_matches_linear_simulation(self):
+        dark = self.paths['real_dir']/'dark.tiff'
+        white = self.paths['real_dir']/'white.tiff'
+        tifffile.imwrite(dark,np.full(self.sensor,250,np.uint16))
+        tifffile.imwrite(white,np.full(self.sensor,250+1024,np.uint16))
+        self.cfg.update(real_flat_correction=True,real_dark_tiff=str(dark),real_flat_tiff=str(white),
+                        real_black_dn=None,real_dn_per_unit=None)
+        out,_ = self._train_once(self.cfg)
+        self._both(out/'best.pt')
+
     def test_ordinary_training_resume_and_deployment(self):
         out,record = self._train_once(self.cfg)
         self.assertEqual(record['physics_rois'],0)

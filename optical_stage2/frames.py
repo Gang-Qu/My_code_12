@@ -11,8 +11,8 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from camera_input import sensor_geometry
-from data import (apply_sensor_crop, center_region, configured_extensions, convert_measurement,
-                  image_files, measurement, paired_files, read_array)
+from data import (apply_sensor_crop, center_region, convert_measurement,
+                  real_image_files, measurement, paired_files, read_array)
 
 
 def list_frames(cfg, split):
@@ -27,7 +27,7 @@ def list_frames(cfg, split):
         return Path(path).expanduser().resolve()
 
     if split == 'real':
-        images = image_files(folder('real_dir'), extensions=configured_extensions(cfg, 'real_image_extensions'))
+        images = real_image_files(dict(cfg, real_dir=folder('real_dir')))
         frames = [(image, None) for image in images]
     else:
         y, z = folder(f'{split}_y'), folder(f'{split}_depth')
@@ -51,7 +51,8 @@ def list_frames(cfg, split):
 def _read_signal(path, c, real):
     meta = {}
     profile = 'real_camera_profile' if real else 'sim_camera_profile'
-    if c.get(profile) or (real and (c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)):
+    if c.get(profile) or (real and (c.get('real_flat_correction', False) is not False
+                                    or c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)):
         y, valid = measurement(path, c, real=real, sensor_meta=meta)
     else:
         tags = {}

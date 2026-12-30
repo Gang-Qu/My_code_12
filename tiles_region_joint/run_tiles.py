@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0,str(ROOT))
 from settings import SETTINGS as BASE, tiled
 from model import DepthModel, load_matching_tensors
-from reconstruct_real import load_checkpoint
+from reconstruct_real import REAL_FLAT, load_checkpoint
 from phase_guided_tiles.inputs import read_input
 from optical_stage2.frames import list_frames
 from tile_inference import tile_plan
@@ -28,6 +28,7 @@ from tiles_region_joint.evaluation import Evaluation
 
 
 SETTINGS = dict(
+    REAL_FLAT,  # 实拍暗场和平场逐像素校正开关、路径见根目录 reconstruct_real.py
     mode='train',                          # train / sim / real / both / physics_check
     tiles_checkpoint=r'D:\reconstruction\tiles\best.pt',  # 首次训练只需已有完整 Tiles DA
     joint_checkpoint='',                   # 测试、续训或初始化新版网络。填写后优先于 tiles_checkpoint

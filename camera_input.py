@@ -92,6 +92,96 @@ def sensor_geometry(path, shape, c, tags, *, real, profile_hw=()):
     return dict(sensor_hw=list(hw), sensor_origin_yx=start)
 
 
+def _raw_uint16(path, key):
+    if path.suffix.lower() not in ('.tif', '.tiff'):
+        raise ValueError(f'{key}={path}: dark/flat correction requires an original uint16 TIFF')
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[0]
+        tags = (tif.shaped_metadata or [{}])[0] or {}
+        if (len(tif.pages) != 1 or len(page.shape) != 2 or page.photometric.name != 'MINISBLACK'
+                or page.dtype != np.uint16 or tags.get('units') not in (None, 'DN')
+                or tags.get('profile_sha256')):
+            raise ValueError(f'{key}={path}: expected one uncalibrated uint16 grayscale sensor frame')
+        return page.asarray(), tags
+
+
+def _reference(c, key):
+    if not c.get(key):
+        raise ValueError(f'real_flat_correction=True requires {key} (full sensor uint16 TIFF)')
+    path = Path(c[key]).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f'{key}={path}: reference TIFF does not exist')
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_size
+
+
+@lru_cache(maxsize=1)
+def _flat_references(dark_id, flat_id, white, minimum, hot):
+    # Cache only the latest full-sensor pair. File changes invalidate the cache.
+    if dark_id[0] == flat_id[0]:
+        raise ValueError('real_dark_tiff and real_flat_tiff must be different files')
+    dark, dt = _raw_uint16(dark_id[0], 'real_dark_tiff')
+    flat, ft = _raw_uint16(flat_id[0], 'real_flat_tiff')
+    if dark.shape != flat.shape:
+        raise ValueError(f'real_dark_tiff shape {dark.shape} differs from real_flat_tiff {flat.shape}')
+    for key, tags in (('real_dark_tiff', dt), ('real_flat_tiff', ft)):
+        if tuple(tags.get('sensor_hw', dark.shape)) != dark.shape or tuple(tags.get('origin_xy', (1,1))) != (1,1):
+            raise ValueError(f'{key} must cover the full sensor at origin_xy=[1,1]')
+    denominator = np.subtract(flat, dark, dtype=np.float32)
+    invalid = (dark >= white) | (flat >= white) | (denominator < minimum)
+    if hot is not None:
+        invalid |= dark >= hot
+    if invalid.all():
+        raise ValueError('No usable real_flat_tiff pixels. Check dark/flat order, real_flat_min_dn, '
+                         'real_dark_hot_dn and real_white_dn.')
+    denominator[invalid] = 0.
+    print(f'[real flat] (scene - dark) / (flat - dark), hw={dark.shape}, '
+          f'invalid reference={invalid.mean():.3%}, min={minimum:g} DN, '
+          f'dark={dark_id[0]}, flat={flat_id[0]}', flush=True)
+    return dark, denominator
+
+
+def flat_references(c):
+    """Load full-sensor references once for reconstruction and input diagnostics."""
+    if c.get('real_flat_correction') is not True:
+        raise ValueError('real_flat_correction must be True or False')
+    if c.get('real_camera_profile') or any(c.get(k) is not None for k in ('real_black_dn','real_dn_per_unit')):
+        warnings.warn('real_flat_correction=True overrides real_camera_profile, real_black_dn and '
+                      'real_dn_per_unit. No extra scaling is applied.', stacklevel=2)
+    white = c.get('real_white_dn', 65504.)
+    minimum = c.get('real_flat_min_dn', 16.)
+    hot = c.get('real_dark_hot_dn', 1000.) if c.get('repair_hot_pixels', True) else None
+    for key, value in (('real_white_dn', white), ('real_flat_min_dn', minimum), ('real_dark_hot_dn', hot)):
+        if key == 'real_dark_hot_dn' and value is None:
+            continue
+        if type(value) not in (int, float) or not 0 < value <= 65535:
+            raise ValueError(f'{key}={value!r}: expected a positive DN threshold up to 65535')
+    return _flat_references(_reference(c, 'real_dark_tiff'), _reference(c, 'real_flat_tiff'),
+                            white, minimum, hot)
+
+
+def decode_dark_flat(path, c, sensor_meta=None):
+    """Direct per-pixel white-reference ratio in the original sensor coordinates."""
+    dark, denom = flat_references(c)
+    raw, tags = _raw_uint16(Path(path), 'real measurement')
+    sensor = sensor_geometry(path, raw.shape, c, tags, real=True, profile_hw=dark.shape)
+    if sensor_meta is not None:
+        sensor_meta.update(sensor)
+    r, x = sensor['sensor_origin_yx']
+    roi = np.s_[r:r+raw.shape[0], x:x+raw.shape[1]]
+    ref = denom[roi]
+    valid = (ref > 0) & (raw < c.get('real_white_dn', 65504.))
+    if not valid.any():
+        raise ValueError(f'{path}: no usable pixels after dark/flat correction in this sensor region')
+    y = np.subtract(raw, dark[roi], dtype=np.float32)
+    np.divide(y, ref, out=y, where=valid)
+    if not valid.all():
+        repair = ~valid
+        y[repair] = 0.
+        _repair(y, valid, repair)
+    return y, valid
+
+
 def decode_dn(path, c, *, real, sensor_meta=None):
     """Return linear sensor intensity and a mask for original usable samples."""
     profile = c.get('real_camera_profile' if real else 'sim_camera_profile')

@@ -90,6 +90,17 @@ class MeasurementComparisonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'max_files_per_group'):
             run(dict(cfg, max_files_per_group=0))
 
+    def test_direct_flat_comparison_keeps_unmodified_legacy_control(self):
+        dark,flat = self.real/'dark.tiff', self.real/'flat.tiff'
+        tifffile.imwrite(dark,np.full_like(self.sensor,255))
+        tifffile.imwrite(flat,np.full_like(self.sensor,12255))
+        cfg = dict(self.c,real_camera_profile='',real_flat_correction=True,
+                   real_dark_tiff=str(dark),real_flat_tiff=str(flat))
+        groups = json.loads((run(cfg)/'summary.json').read_text(encoding='utf-8'))['groups']
+        self.assertEqual(groups['real_flat']['usable']['files'],1)
+        self.assertEqual(groups['real_flat']['usable']['median_of_files']['p95'],.25)
+        self.assertAlmostEqual(groups['real_legacy']['usable']['median_of_files']['p95'],3255/65535)
+
 
 if __name__ == '__main__':
     unittest.main()

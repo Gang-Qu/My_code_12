@@ -10,14 +10,16 @@ import warnings
 
 import numpy as np
 
-from camera_input import profile_for
+from camera_input import flat_references, profile_for
 from data import (apply_sensor_crop, center_region, configured_extensions, image_files,
-                  measurement, read_array, resize_measurement)
+                  measurement, read_array, real_image_files, resize_measurement)
+from reconstruct_real import REAL_FLAT
 from settings import SETTINGS, tiled
 
 # 可以直接修改此处的路径。保留 SETTINGS[...] 时沿用 settings.py。
 COMPARE = dict(
     SETTINGS,
+    **REAL_FLAT,
     sim_dir=SETTINGS['train_y'],           # 线性仿真目录，或带 DN 标签的 camera_uint16
     real_dir=SETTINGS['real_dir'],          # 原始实拍 TIFF，不要混入暗场/白纸
     sim_camera_profile=SETTINGS['sim_camera_profile'],    # 线性留空，DN 填生成时的 JSON
@@ -95,6 +97,13 @@ def _raw(path, white):
 
 
 def _modes(c):
+    if c.get('real_flat_correction', False) is not False:
+        dark, _ = flat_references(c)
+        info = dict(white_dn=float(c['real_white_dn']), gain_source='dark_flat_ratio',
+                    dark_tiff=str(c['real_dark_tiff']), flat_tiff=str(c['real_flat_tiff']))
+        legacy = dict(c, real_flat_correction=False, real_camera_profile='', real_black_dn=None,
+                      real_dn_per_unit=None, sensor_hw=c.get('sensor_hw') or list(dark.shape))
+        return {'real_legacy': legacy, 'real_flat': c}, info
     profile = c.get('real_camera_profile')
     manual = [c.get('real_black_dn'), c.get('real_dn_per_unit')]
     if any(v is not None for v in manual) and (profile or None in manual):
@@ -176,7 +185,7 @@ def run(c=COMPARE):
     rows = []
     for real, key, ext in ((False, 'sim_dir', 'train_image_extensions'),
                            (True, 'real_dir', 'real_image_extensions')):
-        files = image_files(c[key], extensions=configured_extensions(c, ext))
+        files = real_image_files(c) if real else image_files(c[key], extensions=configured_extensions(c, ext))
         if limit and len(files) > limit:
             files = [files[i] for i in np.linspace(0, len(files)-1, limit, dtype=int)]
         for i, path in enumerate(files, 1):
@@ -208,7 +217,8 @@ def run(c=COMPARE):
         writer.writerows(rows)
     report = dict(
         groups=groups, real_detector=detector,
-        sim_camera_profile=str(c['sim_camera_profile'] or ''), real_camera_profile=str(c['real_camera_profile'] or ''),
+        sim_camera_profile=str(c['sim_camera_profile'] or ''),
+        real_camera_profile='' if c.get('real_flat_correction') else str(c['real_camera_profile'] or ''),
         notes=[
             '每张图单独统计，再对每个指标取各非空图的中位数。所有 fraction 为 0 到 1。',
             'all 是 DA 标准化前的全体测量值。usable 仅计读取器有效像素，不涉及深度真值。legacy 仅排除非有限值。',

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from data import (configured_extensions, image_files, measurement, resize_measurement,
+from data import (real_image_files, measurement, resize_measurement,
                   center_region, apply_sensor_crop)
 from model import DepthModel, load_matching_tensors
 from outputs import save_result
@@ -15,6 +15,15 @@ from settings import SETTINGS, tiled, validate_spatial
 from tile_inference import tile_plan, tiled_predict
 
 CHECKPOINT = None  # legacy script override; prefer settings.py inference_checkpoint
+
+# 独立实拍、tiles_region_joint 和 compare_measurements 共用。开启后替代 JSON 和手动黑电平/增益。
+REAL_FLAT = dict(
+    real_flat_correction=False,  # True 时逐像素计算 (实拍 - 暗场) / (平场 - 暗场)
+    real_dark_tiff=r'D:\camera\dark.tiff',
+    real_flat_tiff=r'D:\camera\white_5cm.tiff',  # 可换为 3 cm 平场做对照
+    real_flat_min_dn=16.,        # 扣暗场后低于此值的平场像素不参与除法
+    real_dark_hot_dn=1000.,      # 暗场达到此值视为坏点，None 关闭此项
+)
 
 
 def inference_options(settings):
@@ -93,11 +102,11 @@ def geometry(y, c, meta=None):
 
 
 def run_real(net, c, folder, device):
+    c = {**REAL_FLAT, **c}
     validate_spatial(c)
     net.eval()
-    extensions = configured_extensions(c, 'real_image_extensions')
     reports = []
-    for i, image in enumerate(image_files(c['real_dir'], extensions=extensions)):
+    for i, image in enumerate(real_image_files(c)):
         start = perf_counter()
         native_coords = tiled(c) or c.get('phase_arch') == 'fusion' or c.get('phase_require_full_sensor')
         sensor_meta = {} if native_coords else None
@@ -111,7 +120,9 @@ def run_real(net, c, folder, device):
         y = y[region]
         valid = valid[region]
         meta['usable_fraction'] = float(valid.mean())
-        meta['real_camera_profile'] = str(c.get('real_camera_profile') or '')
+        meta['real_camera_profile'] = '' if c['real_flat_correction'] else str(c.get('real_camera_profile') or '')
+        if c['real_flat_correction']:
+            meta['flat_correction'] = {k: str(c[k]) if k.endswith('_tiff') else c[k] for k in REAL_FLAT}
         meta['real_origin_xy'] = c.get('real_origin_xy')
         if not valid.any():
             raise ValueError(f'{image}: no usable data in center crop')
@@ -261,13 +272,15 @@ def resolve_inference_geometry(net, config, settings):
 
 
 def inference_model(settings, report_path):
+    settings = {**REAL_FLAT, **settings}
     path = settings.get('inference_checkpoint') or CHECKPOINT
     strict = settings['strict_inference_weights']
     if path:
         net, config = load_checkpoint(path, settings['device'], strict=strict, report_path=report_path)
         # Sensor calibration belongs to the current acquisition, independent of model weights.
         for key in ('real_camera_profile', 'real_origin_xy', 'real_black_dn', 'real_dn_per_unit',
-                    'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile', 'real_dir', 'real_image_extensions'):
+                    'real_white_dn', 'repair_hot_pixels', 'sim_camera_profile', 'real_dir', 'real_image_extensions',
+                    *REAL_FLAT):
             if key in settings:
                 config[key] = settings[key]
             elif key in SETTINGS:

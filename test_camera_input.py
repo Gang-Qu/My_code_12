@@ -111,6 +111,79 @@ class CameraInputTest(unittest.TestCase):
         self.assertIsNone(restored['real_black_dn'])
         self.assertEqual(restored['center_crop_hw'],[10,14])
 
+    def _flat_pair(self):
+        row, col = np.indices(self.hw)
+        dark = (230 + 2*row + col).astype(np.uint16)
+        net = (1000 + 6*row + 42*col).astype(np.uint16)
+        tifffile.imwrite(self.root/'dark.tif', dark)
+        tifffile.imwrite(self.root/'flat.tif', dark + net)
+        tifffile.imwrite(self.raw, dark + net//2)
+        c = dict(self.cfg, real_camera_profile='', real_flat_correction=True,
+                 real_dark_tiff=str(self.root/'dark.tif'), real_flat_tiff=str(self.root/'flat.tif'))
+        return c, dark, net
+
+    def test_dark_flat_ratio_with_bad_references_and_saturation(self):
+        c, dark, net = self._flat_pair()
+        frame = dark + net//2
+        frame[0,0] = dark[0,0] - 30
+        frame[0,2] = dark[0,2] + net[0,2]*2
+        frame[10,3] = 65504
+        dark[self.hot] = 4385
+        flat = dark + net
+        flat[3,3], flat[4,6], flat[12,12] = dark[3,3], dark[4,6] - 1, 65504
+        flat[6,16] = dark[6,16]+2
+        tifffile.imwrite(c['real_dark_tiff'], dark)
+        tifffile.imwrite(c['real_flat_tiff'], flat)
+        tifffile.imwrite(self.raw, frame)
+        with self.assertWarnsRegex(UserWarning, 'overrides'):
+            y, ok = measurement(self.raw,dict(c,real_camera_profile='not_read.json'),real=True)
+        self.assertEqual(y.dtype,np.float32)
+        self.assertEqual((~ok).sum(),6)
+        self.assertFalse(ok[self.hot])
+        self.assertAlmostEqual(y[0,0],-.03)
+        self.assertEqual(y[0,2],2.)
+        np.testing.assert_array_equal(y[~ok],.5)
+        self.assertTrue(np.isfinite(y).all())
+
+    def test_dark_flat_shared_by_real_scripts_before_crop(self):
+        from optical_stage2.frames import list_frames
+        from phase_guided_tiles.inputs import read_input
+        from unittest.mock import Mock
+        c, dark, net = self._flat_pair()
+        tifffile.imwrite(self.raw,(dark+net//2)[3:13,6:20])
+        c.update(real_origin_xy=[7,4],center_crop_hw=[6,8])
+        pairs = list_frames(c,'real')
+        self.assertEqual(len(pairs),1)
+        joint = read_input(c,'real',pairs[0])
+        self.assertEqual(joint['origin_yx'],(5,9))  # [7,4] one-based xy + a (2,3) center crop
+        np.testing.assert_array_equal(joint['y'],.5)
+        with patch('reconstruct_real.reconstruct', side_effect=lambda net,y,c,device,**kw: y*2):
+            run_real(Mock(),c,self.root/'out','cpu')
+        with np.load(self.root/'out/0000_real.npz') as f:
+            np.testing.assert_array_equal(f['measurement'],joint['y'])
+        linear = np.full(self.hw,1.3,np.float32)
+        tifffile.imwrite(self.root/'sim.tiff',linear,metadata=dict(units='linear'))
+        np.testing.assert_array_equal(measurement(self.root/'sim.tiff',c)[0],linear)
+
+    def test_flat_toggle_uses_current_config_and_validates_paths(self):
+        c, dark, net = self._flat_pair()
+        old = dict(c,real_flat_correction=False,real_dark_tiff='unused',
+                   real_black_dn=250.,real_dn_per_unit=5000.)
+        with patch('reconstruct_real.load_checkpoint',return_value=(None, dict(c))):
+            _,cfg,_ = inference_model(dict(old,inference_checkpoint='old.pt'),None)
+        self.assertFalse(cfg['real_flat_correction'])
+        np.testing.assert_allclose(measurement(self.raw,cfg,real=True)[0],(dark.astype(float)+net/2-250)/5000)
+        with self.assertRaisesRegex(ValueError,'real_flat_min_dn'):
+            measurement(self.raw,dict(c,real_flat_min_dn=0),real=True)
+        with self.assertRaisesRegex(FileNotFoundError,'real_dark_tiff'):
+            measurement(self.raw,dict(c,real_dark_tiff=str(self.root/'missing.tiff')),real=True)
+        tifffile.imwrite(c['real_flat_tiff'],dark)
+        with self.assertRaisesRegex(ValueError,'No usable'):
+            measurement(self.raw,c,real=True)
+        tifffile.imwrite(c['real_flat_tiff'],dark[:-1])
+        with self.assertRaisesRegex(ValueError,'shape'):
+            measurement(self.raw,c,real=True)
+
 
 if __name__ == '__main__':
     unittest.main()

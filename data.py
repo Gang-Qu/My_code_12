@@ -49,6 +49,9 @@ def check_clip_depth_range(path, tags, c):
 
 
 def measurement(path, c, *, real=False, sensor_meta=None, check_depth_range=False):
+    if real and c.get('real_flat_correction', False) is not False:
+        from camera_input import decode_dark_flat
+        return decode_dark_flat(path, c, sensor_meta)
     profile = c.get('real_camera_profile' if real else 'sim_camera_profile')
     manual = real and (c.get('real_black_dn') is not None or c.get('real_dn_per_unit') is not None)
     if manual and profile:
@@ -200,6 +203,16 @@ def image_files(folder, *, extensions=EXT):
     files = sorted(p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in extensions)
     if not files:
         raise ValueError(f'No measurement images ({sorted(extensions)}) in {folder}')
+    return files
+
+
+def real_image_files(c):
+    files = image_files(c['real_dir'], extensions=configured_extensions(c, 'real_image_extensions'))
+    if c.get('real_flat_correction'):
+        refs = {Path(c[k]).expanduser().resolve() for k in ('real_dark_tiff', 'real_flat_tiff') if c.get(k)}
+        files = [p for p in files if p.resolve() not in refs]
+        if not files:
+            raise ValueError(f"real_dir={c['real_dir']}: no scene images after excluding dark and flat TIFFs")
     return files
 
 
