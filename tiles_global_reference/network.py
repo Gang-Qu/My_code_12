@@ -59,15 +59,26 @@ class CrossAttention(nn.Module):
         keep = usable | ~usable.any()
         return k[None], v[None], keep[None, None, None, :]
 
-    def forward(self, x, memory):
+    def forward(self, x, memory, *, position=None):
         n, length, _ = x.shape
-        q = self.query(x).view(n, length, self.heads, -1).transpose(1, 2)
+        q = self.query(x if position is None else x + position).view(n, length, self.heads, -1).transpose(1, 2)
         k, v, keep = memory
         # Batch dimension broadcasts one scene's K/V over its local windows.
         a = F.scaled_dot_product_attention(q, k.to(q.dtype).expand(n,-1,-1,-1),
                                           v.to(q.dtype).expand(n,-1,-1,-1), attn_mask=keep)
         residual = self.out(a.transpose(1, 2).reshape(n, length, -1))
         return x + (residual * self.gate).to(x.dtype)
+
+
+def set_da_training(tiles, mode):
+    if mode not in ('frozen','decoder','all'):
+        raise ValueError('train_tiles must be frozen, decoder or all')
+    tiles.requires_grad_(mode=='all')
+    tiles.freeze_encoder, tiles.freeze_depth = mode!='all', mode=='frozen'
+    if mode=='decoder':
+        tiles.da.depth_head.requires_grad_(True)
+        if tiles.calibration is not None:
+            tiles.calibration.requires_grad_(True)
 
 
 class ReferenceTiles(nn.Module):
@@ -94,15 +105,7 @@ class ReferenceTiles(nn.Module):
         self.cross.requires_grad_(c['use_references'])
         if self.joint:
             base.requires_grad_(c['train_joint_head'])
-        mode = c['train_tiles']
-        if mode not in ('frozen','decoder','all'):
-            raise ValueError('train_tiles must be frozen, decoder or all')
-        tiles.requires_grad_(mode=='all')
-        tiles.freeze_encoder, tiles.freeze_depth = mode!='all', mode=='frozen'
-        if mode=='decoder':
-            tiles.da.depth_head.requires_grad_(True)
-            if tiles.calibration is not None:
-                tiles.calibration.requires_grad_(True)
+        set_da_training(tiles,c['train_tiles'])
         self.train()
 
     @property
@@ -171,6 +174,9 @@ def predict(net, frame, c, device, *, controls=False, enabled=True):
         raise ValueError('Call net.eval() before deterministic inference')
     origin, sensor = frame['origin_yx'], frame['sensor_hw']
     y, valid = (torch.as_tensor(frame[k],device=device) for k in ('y','measurement_valid'))
+    if c['pipeline'] == 'reference_da':
+        z, report = net.reconstruct(y,valid,origin,sensor,enabled=enabled and c['use_references'])
+        return z.cpu().numpy(), report, None
     if c['pipeline'] == 'reference_only':
         if not enabled or controls:
             raise ValueError('reference_only requires its small patches and has no Joint outputs')

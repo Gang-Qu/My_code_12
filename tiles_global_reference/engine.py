@@ -21,7 +21,7 @@ from tiles_region_joint.run_tiles import MODEL_KEYS, _clear, _log, _save
 from .evaluation import evaluate
 from .frames import training_frames
 from .network import ReferenceTiles, predict
-from . import reference_only
+from . import reference_only, reference_da
 from .weights import build_base, load_base
 
 VERSION = 'tiles-global-reference-v1'
@@ -33,7 +33,7 @@ RESUME = ('train_tiles','train_joint_head','use_references','lr_scheduler','plat
 
 
 def _geometry(c):
-    keys = reference_only.GEOMETRY if c['pipeline']=='reference_only' else RESTORE
+    keys = {'reference_only':reference_only.GEOMETRY,'reference_da':reference_da.GEOMETRY}.get(c['pipeline'],RESTORE)
     return {k:c[k] for k in keys}
 
 
@@ -89,11 +89,14 @@ def restore(c, device):
     ck = {} if scratch else torch.load(path, map_location='cpu', weights_only=True)
     if not scratch and (not isinstance(ck,dict) or not ck):
         raise ValueError(f'{path}: expected a nonempty checkpoint dictionary')
+    patch_da = c['pipeline']=='reference_da' or ck.get('version')==reference_da.VERSION
     small = c['pipeline']=='reference_only' or ck.get('version')==reference_only.VERSION
     current = ck.get('version') == VERSION
-    if c['resume'] and not (current or small):
+    if c['resume'] and not (current or small or patch_da):
         raise ValueError('Use resume=False for old checkpoints. Only a reference training run can resume.')
-    if small:
+    if patch_da:
+        net,arch,report = reference_da.restore_da(c,path,ck,reference_version=VERSION)
+    elif small:
         net, report = _small_model(c,path,ck)
         arch = {}
     elif current:
@@ -142,7 +145,13 @@ def restore(c, device):
           f"新增 {missing:,}，源端跳过 {report['skipped_source_numel']:,}，可训练 {active:,}。"
           f"{'。'.join(report['reasons'])}",flush=True)
     print('[geometry]',_geometry(c),flush=True)
-    if small:
+    if patch_da:
+        print(f"[reference_da] {arch['encoder']} DINOv2 + DPT，仅同帧小块。"
+              f"训练分批 {c['da_patch_micro_batch']}，推理分批 {c['reference_inference_batch']}，"
+              f"跨块注意力 {c['use_references']}，DA 训练范围 {c['train_tiles']}。",flush=True)
+        if ck.get('version')!=reference_da.VERSION and c['use_references']:
+            print('[init] 跨块门控为零，直接推理仅用于小块 DA 基线。跨块交互需训练。',flush=True)
+    elif small:
         print('[reference_only] 仅小块。无大窗、DA 或 Joint。训练数量由 reference_grid_hw 决定，'
               '自动关闭配对重叠和区域损失。',flush=True)
     elif not current and c['use_references']:
@@ -163,7 +172,8 @@ def _optimizer(net,c):
     if net.tiles.coord_embed is not None:
         enc.update(net.tiles.coord_embed.parameters())
     local = set(net.tiles.parameters())
-    ref = set(net.encoder.parameters()) | set(net.cross.parameters())
+    context = net.position if c['pipeline']=='reference_da' else net.encoder
+    ref = set(context.parameters()) | set(net.cross.parameters())
     groups = {k:[] for k in ('reference','encoder','decoder','head')}
     for p in net.parameters():
         if p.requires_grad:
@@ -176,7 +186,7 @@ def _optimizer(net,c):
 
 
 def _groups(net,valid,c,epoch,index):
-    if c['pipeline']=='reference_only':
+    if c['pipeline'] in ('reference_only','reference_da'):
         for group in range(c['train_batches_per_frame']):
             seed = int(np.random.SeedSequence([c['seed'],epoch,index,group]).generate_state(1)[0])
             yield reference_only.field_starts(valid.shape,c,seed),[]
@@ -197,7 +207,7 @@ def objective(net, f, tensors, starts, edges, c, seed, op=None, clear=None):
     # Joint controls autocast inside its DA call. Keep graph solving and loss reductions in FP32.
     with torch.autocast(y.device.type,dtype=getattr(torch,c['precision']),
                         enabled=not net.joint and c['precision']!='float32'):
-        if c['pipeline']=='reference_only':
+        if c['pipeline'] in ('reference_only','reference_da'):
             pred = net.training_patches(y,measured,starts,size,origin,sensor)
             prior = scene = coarse = None
         else:
@@ -266,7 +276,7 @@ def _epoch(net,c,device,pairs,out,epoch,opt,scaler,op):
     sums = {}
     step = pending = rois = skipped = 0
     empty_groups = 0
-    small = c['pipeline']=='reference_only'
+    small = c['pipeline'] in ('reference_only','reference_da')
     counts = []
     opt.zero_grad(set_to_none=True)
     for count,(index,f) in enumerate(training_frames(c,pairs,order),1):
@@ -319,7 +329,7 @@ def _epoch(net,c,device,pairs,out,epoch,opt,scaler,op):
         _step(net,opt,scaler,pending,c)
     if op is not None and not rois:
         print('[physics] No usable physical ROI. Run physics_check to verify optical inputs.')
-    gates = {'patch_context':net.context} if small else net.cross
+    gates = {'patch_context':net.context} if c['pipeline']=='reference_only' else net.cross
     return dict(steps=step,skipped_frames=skipped,physics_rois=rois,empty_groups=empty_groups,
                 min_large_windows=min(a for a,b in counts),max_large_windows=max(a for a,b in counts),
                 min_small_patches=min(b for a,b in counts),max_small_patches=max(b for a,b in counts),
@@ -364,6 +374,8 @@ def train(net,arch,c,device,pairs,sim,real,out,state,op):
         ck = dict(geometry=_geometry(c),model=net.state_dict(),trainer=trainer)
         if c['pipeline']=='reference_only':
             ck.update(version=reference_only.VERSION)
+        elif c['pipeline']=='reference_da':
+            ck.update(version=reference_da.VERSION,tiles_config=arch)
         else:
             ck.update(version=VERSION,tiles_config=arch)
         _save(out/(tag+'.pt'),ck)

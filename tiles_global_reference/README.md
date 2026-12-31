@@ -11,10 +11,63 @@
 | `tiles` | 默认 2，受 `batch_size` 控制 | 128 | 2 个大窗 |
 | `joint` | `quad` 通常 4，`pair` 通常 2 | 128 | 相邻大窗，另有整帧低分辨率灰度概览监督 |
 | `reference_only` | 0 | 128 | 全部 128 个小块 |
+| `reference_da` | 0 | 128 | 预训练 DINOv2 编码、全场交互、原 DPT 解码全部 128 个小块 |
 
 前两种模式默认 `tile_micro_batch=2`，即 DA 每次最多处理 2 个大窗，同组共享小块特征。边界、有效真值分布和实际 ROI 尺寸可能减少可用大窗数。`use_references=False` 可在这两种模式关闭参考。原 Tiles 的 `use_global_depth` 若开启还会处理缩小的全场图。在每轮首组查看 `[sampling]`，在 history.jsonl 中查看每轮大窗和小块的实际数量范围。整帧预测只在预览、验证和实拍时执行，训练损失不依赖整图拼接。
 
-## 独立小块模式
+## 全场随机小块直接输入预训练 DA
+
+在 [run_reference.py](run_reference.py) 顶部修改已有项即可。网络实现在 [reference_da.py](reference_da.py)。建议先用已有的仿真 Tiles DA 权重，再对比官方米制权重。
+
+```python
+mode='train',
+pipeline='reference_da',
+checkpoint=r'D:\reconstruction\tiles\best.pt',
+weights_kind='auto',
+resume=False,
+train_tiles='decoder',
+use_references=True,
+compare_without_references=False,
+reference_grid_hw=[8,16],
+reference_patch_hw=[112,112],
+da_patch_micro_batch=16,
+da_context_levels=[2,3,4],
+reference_inference_batch=64,
+reference_overlap_hw=None,
+```
+
+### 一组小块怎样进入 DA
+
+下面以 ViT-S 为例。M 为同一帧的采样块数，B 为一次并行处理的块数。默认 M=128、B=16。每组只进行一次反向传播，8 批共同建立全场特征。每批之间不会更新权重。
+
+| 计算位置 | 张量尺寸 | 作用 |
+|---|---|---|
+| 原生小块 | M×112×112 | 在全场合法起点上分层随机抽样，记录每块真实传感器坐标，不进行图像缩放 |
+| DA 输入 | B×3×112×112 | 灰度复制三通道，沿用原 DA 的均值和标准差。尺寸不整除 14 时仅补右侧及下侧 |
+| DINOv2 | 每级 B×64×384 | 每个 14×14 区域形成一个 token。ViT-S 取第 3、6、9、12 层，保留各自的 CLS |
+| 每级的全场参考 | M×384 | 每块按有效测量的面积加权池化，再加入归一化传感器中心坐标的位置嵌入 |
+| 块间注意力 | 每级 B×64×384 | 每块的 64 个空间 token 都可查询同一帧所有 M 个参考。默认只更新第 2、3、4 级，第 1 级保留原局部特征 |
+| 原 DPT 的四级投影 | B×48×32×32，B×96×16×16，B×192×8×8，B×384×4×4 | 按每个小块自己的 8×8 布局恢复空间顺序，经过预训练的 DPT 多尺度融合与输出头 |
+| 预测与监督 | M×112×112 | 每个小块像素只与对应坐标真值比较，补边部分裁去。原始米制输出尺度、已有的相对深度转换和可选细化层均保留 |
+
+直接把小块沿 batch 维输入原 DA 时，块与块之间没有注意力连接。把不相邻的小块拼成图又会让卷积跨越虚假边界。因此这里保留原来的块内编码，在四级特征送入 DPT 之前建立同帧的跨块联系。每一级查询的计算为
+
+$$
+T_i=\frac{\sum_j m_{ij}F_{ij}}{\sum_j m_{ij}}+p_i,\qquad
+F'_{ij}=F_{ij}+g\odot W_o\,\mathrm{Attention}(Q(F_{ij}+p_i),K(T),V(T)).
+$$
+
+其中 i 是小块，j 是块内 token，F 是 DINOv2 特征，m 是该 token 内有效测量的比例，p 是小块中心位置嵌入。T 收集同帧各块的摘要。没有有效测量的块不参加键和值的计算。g 为可学习的逐通道门控，初始为零。新注意力不会改变初始 DA 在**同一批小块**上的预测。更换窗口尺寸后，预测可以与旧大窗不同。对 ViT-S 的默认设置，新增参数共 608,352 个。全场信息只在特征层交换，未将来自远处的潜在边界直接写入本块。
+
+### 权重、训练和评估
+
+- **初始化**。可直接加载原 Tiles、Joint、旧方案 E 或官方 DA V2 权重。Joint 和旧方案 E 只取其中的局部 DA 及其附属层，旧跨窗模块和旧参考 CNN 会跳过，加载量及原因写入 weight_load.json。纯 CNN 的 `reference_only` 权重不含 DA，不能作为新模式的初始化。使用官方 Hypersim ViT-S 米制权重时，设置 `encoder='vits'`、`da_model_type='metric'`、`metric_max_depth=20.`，实验监督范围仍可设为 0.6–9 m。相对深度裸权重需要先训练米制转换。
+- **优化**。`train_tiles='decoder'` 冻结 DINOv2，训练 DPT、跨块注意力、位置嵌入及已有的米制转换层。`'frozen'` 只训练新模块，`'all'` 同时微调编码器。对应学习率由 `lr_decoder`、`lr_reference` 和 `lr_encoder` 控制。原 `reference_layers` 与大窗的 `batch_size`、`layout`、`tile_hw`、`overlap_hw` 在这里不控制小块处理。保持原米制 L1 与深度梯度损失，关闭大窗的配对、图校正和概览损失。可选物理项要求物理 ROI 与散斑边缘合起来能放进小块。
+- **显存**。`da_patch_micro_batch` 限制一次 DINO 或 DPT 的并行块数。反向传播前仍要保留整组多尺度特征，分批不能等比例压缩总显存。可开 `checkpoint_tiles=True` 重算激活，或把网格改为 `[8,8]`。若需要更多近距离散斑上下文，建议对照 128 个 112×112 与 56 个 168×168 小块，两组总像素预算接近。14×14 只对应一个 DA 图像 token，无法充分利用 DPT 空间层次。
+- **测试**。将 `checkpoint` 改为本模式的 best.pt，设 `mode='sim'`、`'real'` 或 `'both'`，`resume=False`。可用 `pipeline='auto'` 自动识别。先用固定分区中心的小块建立同一套全场特征，随后完整滑动覆盖给定 ROI。默认 3672×5496 输入对应 128 个参考块和 2904 个待解码小块，重叠 28 像素，融合后输出原尺寸米制深度。参考块集合不随推理分批改变。不开启全场交互时省去这 128 个参考块的编码。
+- **对照**。先用 `compare_without_references=True` 评估同一权重开关交互后的结果。再从相同预训练权重出发，保持小块采样、总训练步数、可训练 DA 层和曝光处理相同，分别训练 `use_references=True` 与 `False`。关闭后仍然逐小块走 DINOv2 和 DPT。另用旧大窗结果作为基准。核对已知距离的实拍区域、重叠误差与仿真分距离 MAE。小块可能缺少完整物体和跨块遮挡信息，降低拼接误差不能保证恢复正确米制深度。
+
+## 独立 CNN 小块模式
 
 在 [run_reference.py](run_reference.py) 顶部修改以下设置，其他路径及保存设置沿用现有入口。
 

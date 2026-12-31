@@ -19,11 +19,12 @@ GEOMETRY = ('pipeline','reference_grid_hw','reference_patch_hw','reference_overl
 
 
 def configure(c):
-    """Share the existing ROI planner and exporters, without enabling local DA."""
-    if not c['use_references'] or c['compare_without_references']:
+    """Shared geometry for both small-patch pipelines. No large-window branch."""
+    da = c['pipeline']=='reference_da'
+    if not da and (not c['use_references'] or c['compare_without_references']):
         raise ValueError('reference_only requires use_references=True and compare_without_references=False')
     if c['use_global_depth'] or c['tile_bias_strength'] or c['w_region']:
-        raise ValueError('reference_only has no DA overview, large-window graph or paired region loss. '
+        raise ValueError('Small patches have no DA overview, large-window graph or paired region loss. '
                          'Use use_global_depth=None, tile_bias_strength=None and w_region=None.')
     for key in ('reference_grid_hw','reference_patch_hw'):
         v = c[key]
@@ -37,12 +38,12 @@ def configure(c):
     if c['reference_overlap_hw'] is None:
         c['reference_overlap_hw'] = [s//4 for s in c['reference_patch_hw']]
     if c['mode']=='train' and c['w_physics'] and any(r>p for r,p in zip(c['physics_roi_hw'],c['reference_patch_hw'])):
-        raise ValueError('For reference_only physical loss, physics_roi_hw plus the PSF halo must fit in '
+        raise ValueError('For small-patch physical loss, physics_roi_hw plus the PSF halo must fit in '
                          'reference_patch_hw. Reduce physics_roi_hw or disable w_physics.')
     c.update(tile_hw=list(c['reference_patch_hw']),overlap_hw=c['reference_overlap_hw'],
              use_global_depth=False,tile_bias_strength=0.,tile_bias_limit_m=.5,
              global_loss_weight=0.,overlap_loss_weight=0.,w_region=0.,w_scene=0.,w_boundary=0.,
-             joint_controls=False,train_joint_head=False,train_tiles='frozen')
+             joint_controls=False,train_joint_head=False,train_tiles=c['train_tiles'] if da else 'frozen')
     tile_plan(c['tile_hw'],c)
 
 
@@ -52,6 +53,27 @@ def field_starts(hw,c,seed=None):
     grid = [min(g,n-p+1) for n,p,g in zip(hw,patch,c['reference_grid_hw'])]
     starts = stratified_starts(hw,grid,patch,'cpu',seed)
     return [tuple(row) for row in starts.tolist()]
+
+
+def sweep(y,c,batch,decode):
+    """Stream all contiguous query patches using one fixed context for this frame."""
+    plan = tile_plan(y.shape,c)
+    h,w = plan['tile_hw']
+    ys,xs = plan['starts_y'],plan['starts_x']
+    wy,wx = _axis_weights(ys,h,y.device),_axis_weights(xs,w,y.device)
+    tracker = TileConsistency(plan) if c['report_tile_consistency'] else None
+    output = torch.zeros_like(y,dtype=torch.float32)
+    stream = product(range(len(ys)),range(len(xs)))
+    while indices := list(islice(stream,batch)):
+        starts = [(ys[i],xs[j]) for i,j in indices]
+        z = decode(starts)
+        if z.shape != (len(starts),h,w):
+            raise ValueError(f'Expected native patch depths {(len(starts),h,w)}, got {tuple(z.shape)}')
+        for (i,j),(r,s),p in zip(indices,starts,z):
+            if tracker is not None:
+                tracker.update(i,j,p,p)
+            output[r:r+h,s:s+w].addcmul_(p,wy[i][:,None]*wx[j][None,:])
+    return output,tracker.result() if tracker is not None else None
 
 
 def _conv(cin,cout):
@@ -110,12 +132,7 @@ class ReferenceOnly(nn.Module):
     def reconstruct(self,y,observed,origin,sensor):
         """Reuse a deterministic token bank through all chunks of a gap-free sweep."""
         c = self.c
-        plan = tile_plan(y.shape,c)
-        h,w = size = plan['tile_hw']
-        ys,xs = plan['starts_y'],plan['starts_x']
-        wy,wx = _axis_weights(ys,h,y.device),_axis_weights(xs,w,y.device)
-        tracker = TileConsistency(plan) if c['report_tile_consistency'] else None
-        output = torch.zeros_like(y,dtype=torch.float32)
+        size = tile_plan(y.shape,c)['tile_hw']
         batch = c['reference_inference_batch']
         with torch.autocast(y.device.type,dtype=getattr(torch,c['precision']),enabled=c['precision']!='float32'):
             tokens,keep = [],[]
@@ -126,12 +143,6 @@ class ReferenceOnly(nn.Module):
                 tokens.append(t)
                 keep.append(k)
             memory = self.context.prepare(torch.cat(tokens),torch.cat(keep))
-            stream = product(range(len(ys)),range(len(xs)))
-            while indices := list(islice(stream,batch)):
-                starts = [(ys[i],xs[j]) for i,j in indices]
-                z = self(*self._inputs(y,observed,starts,size,origin,sensor),memory)
-                for (i,j),(r,s),p in zip(indices,starts,z):
-                    if tracker is not None:
-                        tracker.update(i,j,p,p)
-                    output[r:r+h,s:s+w].addcmul_(p,wy[i][:,None]*wx[j][None,:])
-        return output,tracker.result() if tracker is not None else None
+            def decode(starts):
+                return self(*self._inputs(y,observed,starts,size,origin,sensor),memory)
+            return sweep(y,c,batch,decode)
