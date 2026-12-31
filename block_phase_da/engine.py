@@ -11,7 +11,8 @@ from outputs import save_result
 from tiles_global_reference.frames import training_frames
 from tiles_region_joint.run_tiles import _save, _log
 from .evaluation import evaluate
-from .reconstruction import predict_tensor
+from .local_decode import select_windows
+from .reconstruction import decode_plan, predict_tensor, predict_stages
 from .weights import VERSION, GEOMETRY
 
 
@@ -33,17 +34,34 @@ def _epoch(net, c, device, pairs, out, epoch, opt, scaler):
     Random(c['seed'] + epoch).shuffle(order)
     totals = dict(loss=0., depth_l1=0., depth_edge=0.)
     step, skipped = 0, []
+    local = c['stage'] == 2 and c['random_local_decode']
+    decoded, available, full_previews = 0, 0, 0
     threshold = train_depth_threshold(c)
-    for n, (_, frame) in enumerate(training_frames(c, pairs, order), 1):
+    for n, (index, frame) in enumerate(training_frames(c, pairs, order), 1):
         if (frame['coverage_percent'] < threshold or not frame['valid'].any()):
             skipped.append(frame['name'])
             continue
         step += 1
         opt.zero_grad(set_to_none=True)
-        print(f"\r[epoch {epoch}] {n}/{len(order)} {frame['name']}  step {step} ...", end='', flush=True)
-        z = predict_tensor(net, frame, c, device, (c['stage'],))[c['stage']]
+        ids, status = None, ''
+        if c['stage'] == 2:
+            layout = decode_plan(tuple((v+13)//14 for v in frame['y'].shape), c)
+            count = len(layout['starts_y']) * len(layout['starts_x'])
+            if local:
+                ids = select_windows(frame['valid'], layout, c['train_decode_windows'], c['seed'], epoch, index)
+            actual = count if ids is None else len(ids)
+            decoded += actual
+            available += count
+            status = f' DPT {actual}/{count}'
+        print(f"\r[epoch {epoch}] {n}/{len(order)} {frame['name']}  step {step}{status} ...", end='', flush=True)
+        outputs = predict_tensor(net, frame, c, device, (c['stage'],), train_windows=ids)
+        z = outputs[c['stage']]
         gt = torch.as_tensor(frame['gt'], device=device, dtype=torch.float32)
         ok = torch.as_tensor(frame['valid'], device=device, dtype=torch.bool)
+        partial = 'train_coverage' in outputs
+        if partial:
+            ok = ok & outputs['train_coverage']
+        del outputs
         terms = loss_terms(z[None], gt[None], ok[None], c)
         scaler.scale(terms['loss']).backward()
         scaler.unscale_(opt)
@@ -53,20 +71,36 @@ def _epoch(net, c, device, pairs, out, epoch, opt, scaler):
         numbers = {key: float(v.detach()) for key, v in terms.items()}
         for key, val in numbers.items():
             totals[key] += val
-        print(f"\r[epoch {epoch}] {n}/{len(order)}  step {step}  loss={numbers['loss']:.5f}  "
+        print(f"\r[epoch {epoch}] {n}/{len(order)}  step {step}{status}  loss={numbers['loss']:.5f}  "
               f"L1={numbers['depth_l1']:.5f}  edge={numbers['depth_edge']:.5f}      ", end='', flush=True)
         every = c['train_save_every']
+        del terms, gt, ok
         if every and (step == 1 or step % every == 0):
             folder = out/'train'/f'epoch{epoch:03d}'
             folder.mkdir(parents=True, exist_ok=True)
-            save_result(folder, f"iter{step:06d}_{frame['name']}", frame['y'], z.detach().cpu().numpy(),
+            if partial:
+                # Never export holes as depth. Only previews require a full, post-update replay.
+                opt.zero_grad(set_to_none=True)
+                try:
+                    preview = predict_stages(net, frame, c, device, (2,))[2]
+                finally:
+                    net.train()
+                full_previews += 1
+            else:
+                preview = z.detach().cpu().numpy()
+            save_result(folder, f"iter{step:06d}_{frame['name']}", frame['y'], preview,
                         {}, c, frame['gt'], measurement_valid=frame['measurement_valid'], save_arrays=False)
-        del terms, gt, ok, z, frame
+            del preview
+        del z, frame
     print()
     if not step:
         raise ValueError('No train frame with valid depth. Check min_train_depth_percent and depth range.')
     opt.zero_grad(set_to_none=True)
-    return dict(steps=step, skipped=skipped, **{k: v/step for k, v in totals.items()})
+    summary = dict(steps=step, skipped=skipped, **{k: v/step for k, v in totals.items()})
+    if available:
+        summary.update(random_local_decode=local, decoded_windows=decoded, total_windows=available,
+                       decoded_fraction=decoded/available, full_preview_replays=full_previews)
+    return summary
 
 
 _RESUME_KEYS = ('train_da', 'lr_scheduler', 'plateau_metric', 'precision', 'seed',
@@ -81,6 +115,15 @@ def train(net, arch, c, device, pairs, sim, real, out, state):
     scaler = torch.amp.GradScaler('cuda', enabled=device.type=='cuda' and c['precision']=='float16')
     start, best = 1, float('inf')
     if state:
+        if c['stage'] == 2:
+            # Legacy trainer state always decoded all windows. Ignore the unused K in full mode.
+            old_local = state.get('random_local_decode', False)
+            if old_local != c['random_local_decode']:
+                raise ValueError(f"resume conflict random_local_decode: checkpoint={old_local}, "
+                                 f"current={c['random_local_decode']}. Use resume=False to transfer weights.")
+            if old_local and state.get('train_decode_windows') != c['train_decode_windows']:
+                raise ValueError(f"resume conflict train_decode_windows: checkpoint={state.get('train_decode_windows')}, "
+                                 f"current={c['train_decode_windows']}. Use resume=False to change K.")
         for key in _RESUME_KEYS:
             if state[key] != c[key]:
                 raise ValueError(f"resume conflict {key}: checkpoint={state[key]!r}, current={c[key]!r}. "
@@ -112,6 +155,8 @@ def train(net, arch, c, device, pairs, sim, real, out, state):
         improved = score < best
         best = min(score, best)
         trainer = dict(epoch=epoch, best=best, optimizer=opt.state_dict(), scaler=scaler.state_dict(),
+                       random_local_decode=c['stage']==2 and c['random_local_decode'],
+                       train_decode_windows=c['train_decode_windows'],
                        scheduler=scheduler.state_dict() if scheduler else None,
                        cpu_rng=torch.get_rng_state(),
                        gpu_rng=torch.cuda.get_rng_state(device) if device.type=='cuda' else None,

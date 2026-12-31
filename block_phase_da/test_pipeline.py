@@ -22,6 +22,7 @@ class TestPipeline(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.cfg = dict(mode='train', device='cpu', epochs=1, train_da='decoder',
+                        stage=1, compare_stages=True, train_decode_windows=2,
                         checkpoint=str(root/'base.pt'), output=str(root/'results'),
                         plots=False, block_hw=[28,28], grid_xy=[2,2],
                         decode_hw=[42,56], decode_overlap_hw=[14,14],
@@ -61,7 +62,14 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(m['out_of_range']['above']['pixels'],1)
         self.assertEqual(m['out_of_range']['below']['pixels'],1)
         b = run(dict(self.cfg, checkpoint=str(a/'epoch001.pt'), stage=2, train_depth_policy='clip'))
+        summary = json.loads((b/'history.jsonl').read_text())['train']
+        self.assertEqual((summary['decoded_windows'], summary['total_windows']), (2, 4))
+        self.assertEqual(summary['full_preview_replays'], 1)
+        self.assertTrue(json.loads((b/'test/epoch001/metrics.json').read_text())['evaluation']['full_decode'])
         cfg = dict(self.cfg, checkpoint=str(b/'best.pt'), stage=2, train_depth_policy='clip')
+        for key, changed in [('random_local_decode', False), ('train_decode_windows', 3)]:
+            with self.assertRaisesRegex(ValueError,key):
+                run(dict(cfg, epochs=2, resume=True, **{key:changed}))
         d = run(dict(cfg, epochs=2, resume=True, compare_stages=False))
         self.assertTrue((d/'epoch002.pt').is_file())
         self.assertFalse((d/'test/epoch002/stage_comparison.csv').exists())

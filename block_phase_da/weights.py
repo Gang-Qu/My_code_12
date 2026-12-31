@@ -8,7 +8,8 @@ from settings import SETTINGS
 
 
 VERSION = 'block-phase-da-v1'
-GEOMETRY = ('block_hw', 'grid_xy', 'decode_hw', 'decode_overlap_hw')
+_LEGACY_GEOMETRY = ('block_hw', 'grid_xy', 'decode_hw', 'decode_overlap_hw')
+GEOMETRY = _LEGACY_GEOMETRY + ('grouped_sampling',)
 
 
 def _source(ck):
@@ -48,8 +49,15 @@ def _geometry(c, ck, kind):
         return {}, {}
     saved = ck.get('geometry')
     if (ck.get('stage') not in (1, 2) or not isinstance(saved, dict)
-            or not all(k in saved for k in GEOMETRY)):
-        raise ValueError(f'{VERSION} 需要 stage 及完整 geometry {GEOMETRY}')
+            or not all(k in saved for k in _LEGACY_GEOMETRY)):
+        raise ValueError(f'{VERSION} 需要 stage 及原有 geometry 字段 {_LEGACY_GEOMETRY}')
+    # Before grouped sampling all v1 checkpoints used regular interleaving.
+    # A missing flag means exactly False, even if the current run defaults to True.
+    saved = {'grouped_sampling': False, **saved}
+    c = {'grouped_sampling': False, **c}
+    for label, cfg in (('checkpoint.geometry', saved), ('settings', c)):
+        if type(cfg['grouped_sampling']) is not bool:
+            raise ValueError(f"{label}.grouped_sampling 必须为布尔值，收到 {cfg['grouped_sampling']!r}")
     changes = {}
     for key, old in [('stage', ck['stage'])] + [(k, saved[k]) for k in GEOMETRY]:
         current = c[key]

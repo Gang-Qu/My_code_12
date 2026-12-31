@@ -8,6 +8,7 @@ from torch.utils.checkpoint import checkpoint
 from data import model_input
 from tile_inference import _axis_weights, tile_plan
 from .geometry import BlockPhase
+from .local_decode import blend_selected
 
 
 def decode_plan(token_hw, c):
@@ -39,10 +40,10 @@ def _encode(net, plan, ids, origin, sensor, y):
 def _decode(net, hw, *tokens):
     # The DA heads in this repository ignore CLS. A physical window has no single phase CLS.
     da = net.da
-    out = da.depth_head([(x, None) for x in tokens], *hw)
+    out = da.depth_head([(x, None) for x in tokens], *hw).float()
     if da.max_depth is not None:
         out = out * da.max_depth
-    z = out[:, 0].float()
+    z = out[:, 0]
     return net.calibration(z) if net.calibration is not None else z
 
 
@@ -57,23 +58,27 @@ def _phase_depth(net, plan, ids, origin, sensor, y):
     return _decode(net, tuple(n // 14 for n in plan.part_hw), *levels)
 
 
-def _restore_levels(plan, chunks, device):
-    """Map the 4 levels from packed row order to physical row order, ignoring only full pad tokens."""
+def _restore_levels(plan, chunks, device, indices=None):
+    """Invert block packing. For local training gather only the selected physical tokens."""
     forward = plan.token_indices(plan.active, device).flatten()
     valid = forward >= 0
     th, tw = plan.token_hw
     inverse = forward.new_empty(th * tw)
     inverse[forward[valid]] = torch.arange(forward.numel(), device=device)[valid]
+    if indices is not None:
+        inverse = inverse.index_select(0, indices.flatten())
     return tuple(torch.cat(level, 0).flatten(0, 1).index_select(0, inverse)
                  for level in zip(*chunks))
 
 
-def _window_indices(layout, device):
+def _window_indices(layout, device, window_ids=None):
     h, w = layout['tile_hw']
     stride = layout['padded_hw'][1]
     local = torch.arange(h, device=device)[:, None] * stride + torch.arange(w, device=device)
-    offsets = torch.tensor([y * stride + x for y, x in product(layout['starts_y'], layout['starts_x'])],
-                           device=device)
+    starts = [y * stride + x for y, x in product(layout['starts_y'], layout['starts_x'])]
+    if window_ids is not None:
+        starts = [starts[i] for i in window_ids]
+    offsets = torch.tensor(starts, device=device)
     return offsets[:, None] + local.reshape(1, -1)
 
 
@@ -93,28 +98,41 @@ def _blend(windows, layout):
     return z.new_zeros(ys[-1] + h, xs[-1] + w).index_add_(0, rows, z)
 
 
-def _physical_depth(net, levels, plan, c, recompute):
+def _physical_depth(net, chunks, plan, c, recompute, train_windows):
     layout = decode_plan(plan.token_hw, c)
-    indices = _window_indices(layout, levels[0].device)
+    device = chunks[0][0].device
+    if train_windows is not None:
+        total = len(layout['starts_y']) * len(layout['starts_x'])
+        if (not train_windows or len(set(train_windows)) != len(train_windows)
+                or min(train_windows) < 0 or max(train_windows) >= total):
+            raise ValueError(f'Expected unique training windows in [0, {total}), got {train_windows!r}')
+        if len(train_windows) == total:
+            train_windows = None
+    indices = _window_indices(layout, device, train_windows)
     n, t = indices.shape
-    # One gather per level, not a full-size autograd slice backward per window.
-    windows = [x.index_select(0, indices.flatten()).reshape(n, t, -1) for x in levels]
+    # Compose the inverse permutation and DPT gather before touching the wide feature tensors.
+    windows = [x.reshape(n, t, -1) for x in _restore_levels(plan, chunks, device, indices)]
+    chunks.clear()
     chunk = c['decode_micro_batch']
     decode = partial(_decode, net, layout['tile_hw'])
     parts = [_maybe_recompute(recompute, decode, *group)
              for group in zip(*(x.split(chunk) for x in windows))]
+    if train_windows is not None:
+        return blend_selected(torch.cat(parts), layout, train_windows, indices, plan.hw)
     z = _blend(torch.cat(parts), layout)
-    return z[:plan.hw[0], :plan.hw[1]]
+    return z[:plan.hw[0], :plan.hw[1]], None
 
 
-def forward_stages(net, y, origin, sensor, c, stages):
-    """Differentiable full-ROI forward; one encoder pass per phase even in a paired comparison."""
+def forward_stages(net, y, origin, sensor, c, stages, *, train_windows=None):
+    """All phases are always encoded. Only an explicit Stage 2 training call may decode a subset."""
     stages = set(stages)
     if not stages or not stages <= {1, 2}:
         raise ValueError(f'Expected a nonempty subset of [1, 2], got {stages}')
+    if train_windows is not None and (not net.training or stages != {2}):
+        raise ValueError('train_windows is restricted to Stage 2 training')
     if getattr(net.da.depth_head, 'use_clstoken', False):
         raise ValueError('This experiment requires the original DA use_clstoken=False head')
-    plan = BlockPhase(y.shape, c['block_hw'], c['grid_xy'])
+    plan = BlockPhase(y.shape, c['block_hw'], c['grid_xy'], grouped=c.get('grouped_sampling', False))
     if len(sensor) != 2 or len(origin) != 2 or any(
             o < 0 or o + n > s for o, n, s in zip(origin, plan.hw, sensor)):
         raise ValueError(f'ROI origin_yx={origin}, hw={plan.hw} exceeds sensor_hw={sensor}')
@@ -141,17 +159,18 @@ def forward_stages(net, y, origin, sensor, c, stages):
         result[1] = plan.restore(torch.stack([depths.get(i, blank) for i in range(plan.count)]))
         depths.clear()
     if 2 in stages:
-        levels = _restore_levels(plan, chunks, y.device)
-        chunks.clear()
-        result[2] = _physical_depth(net, levels, plan, c, recompute)
+        result[2], coverage = _physical_depth(net, chunks, plan, c, recompute, train_windows)
+        if coverage is not None:
+            result['train_coverage'] = coverage
     return result
 
 
-def predict_tensor(net, frame, c, device, stages):
+def predict_tensor(net, frame, c, device, stages, *, train_windows=None):
     y = torch.as_tensor(frame['y'], device=device, dtype=torch.float32)
     amp = y.is_cuda and c['precision'] != 'float32'
     with torch.autocast(y.device.type, enabled=amp, dtype=getattr(torch, c['precision']) if amp else None):
-        return forward_stages(net, y, frame['origin_yx'], frame['sensor_hw'], c, stages)
+        return forward_stages(net, y, frame['origin_yx'], frame['sensor_hw'], c, stages,
+                              train_windows=train_windows)
 
 
 @torch.no_grad()

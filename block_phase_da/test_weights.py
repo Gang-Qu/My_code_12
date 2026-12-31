@@ -73,6 +73,8 @@ class TestWeights(unittest.TestCase):
                 self.assertFalse(net.training)
                 self.assertEqual(report['trainable_numel'], 0)
                 self.assertEqual(report['skipped_source_numel'], 5)
+                self.assertEqual(report['skipped_source'], {'context.dummy': 5})
+                self.assertTrue(report['reasons'])
                 self.assertEqual(report['loaded_numel'], report['total_numel'])
                 self.assertTrue(torch.equal(net.coord_embed.weight, self.src.coord_embed.weight))
 
@@ -95,22 +97,51 @@ class TestWeights(unittest.TestCase):
 
     def test_resume_and_transfer(self):
         arch = self.load(dict(config=self.cfg, model=self.src.state_dict()))[1]
+        cfg = dict(self.cfg, grouped_sampling=True)
         ck = dict(version=VERSION, stage=1, model=self.src.state_dict(), arch=arch,
-                  trainer=dict(epoch=3), geometry={k: self.cfg[k] for k in GEOMETRY})
+                  trainer=dict(epoch=3), geometry={k: cfg[k] for k in GEOMETRY})
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'epoch3.pt'
             torch.save(ck, path)
-            net, _, report, trainer = load_da(dict(self.cfg, checkpoint=path, resume=True), 'cpu')
+            net, _, report, trainer = load_da(dict(cfg, checkpoint=path, resume=True), 'cpu')
         self.assertEqual(trainer, ck['trainer'])
         self.assertEqual(report['changes'], {})
         self.assertTrue(all(torch.equal(v, ck['model'][k]) for k, v in net.state_dict().items()))
         with self.assertRaisesRegex(ValueError, 'stage'):
-            self.load(ck, stage=2, resume=True)
+            self.load(ck, stage=2, grouped_sampling=True, resume=True)
         with self.assertRaisesRegex(ValueError, 'grid_xy'):
-            self.load(ck, grid_xy=[2, 3], resume=True)
+            self.load(ck, grid_xy=[2, 3], grouped_sampling=True, resume=True)
+        with self.assertRaisesRegex(ValueError, 'grouped_sampling'):
+            self.load(ck, grouped_sampling=False, resume=True)
         _, _, report, state = self.load(ck, stage=2, grid_xy=[2, 3])
         self.assertEqual(report['changes']['grid_xy']['effective'], [2, 3])
+        self.assertEqual(report['changes']['grouped_sampling'], dict(checkpoint=True, effective=False))
         self.assertEqual(state, {})
+
+    def test_regular_v1_legacy_checkpoint(self):
+        legacy = ('block_hw', 'grid_xy', 'decode_hw', 'decode_overlap_hw')
+        ck = dict(version='block-phase-da-v1', stage=2, model=self.src.state_dict(),
+                  arch=self.cfg, trainer=dict(epoch=4), geometry={k: self.cfg[k] for k in legacy})
+        # Old caller and old file, both without the new settings.
+        _, _, report, state = self.load(ck, stage=2, resume=True)
+        self.assertEqual(state, ck['trainer'])
+        self.assertEqual(report['changes'], {})
+        # Switching the spatial permutation changes no DA tensors.
+        net, _, report, state = self.load(ck, stage=2, grouped_sampling=True, random_local_decode=True,
+                                          train_decode_windows=12)
+        self.assertEqual(report['changes'], dict(grouped_sampling=dict(checkpoint=False, effective=True)))
+        self.assertEqual(report['loaded_numel'], report['total_numel'])
+        self.assertEqual(report['skipped_source_numel'], 0)
+        self.assertTrue(all(torch.equal(v, ck['model'][k]) for k, v in net.state_dict().items()))
+        self.assertEqual(state, {})
+        self.assertNotIn('grouped_sampling', ck['geometry'])
+        with self.assertRaisesRegex(ValueError, 'grouped_sampling'):
+            self.load(ck, stage=2, grouped_sampling=True, resume=True)
+        with self.assertRaisesRegex(ValueError, 'checkpoint.geometry.grouped_sampling'):
+            self.load(dict(ck, geometry=dict(ck['geometry'], grouped_sampling='False')), stage=2)
+        del ck['geometry']['block_hw']
+        with self.assertRaisesRegex(ValueError, 'block_hw'):
+            self.load(ck, stage=2)
 
 
 if __name__ == '__main__':

@@ -111,7 +111,8 @@ def evaluate(net, c, device, pairs, split, folder, save, *, epoch=0):
         elif not mask.any():
             raise ValueError(f'{name}: real ROI has no valid measurement pixels')
         label = f'{len(rows[main]):04d}_{name}'
-        geometry = BlockPhase(mask.shape, c['block_hw'], c['grid_xy']).summary()
+        geometry = BlockPhase(mask.shape, c['block_hw'], c['grid_xy'],
+                              grouped=c.get('grouped_sampling', False)).summary()
         print(f'[{split} {i}/{len(pairs)}] {name} {mask.shape} stages={stages}', flush=True)
         maps = predict_stages(net, frame, c, device, stages)
         for s in stages:
@@ -155,6 +156,9 @@ def evaluate(net, c, device, pairs, split, folder, save, *, epoch=0):
         result.update(_scores(totals[s], real))
         result.update(epoch=epoch, stage=s, per_image=rows[s], skipped_frames=skipped,
                       evaluation=dict(split=split, block_hw=c['block_hw'], grid_xy=c['grid_xy'],
+                                      grouped_sampling=c.get('grouped_sampling', False),
+                                      decode_hw=c.get('decode_hw'), decode_overlap_hw=c.get('decode_overlap_hw'),
+                                      full_decode=True,
                                       seam_flat_m=flat_m, bin_width_m=float(DEPTH_BIN_WIDTH_M),
                                       retained_frames=len(rows[s]), total_frames=len(pairs)))
         if split == 'sim' and c.get('plots', True):

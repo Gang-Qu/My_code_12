@@ -1,4 +1,4 @@
-"""Reversible regular block interleaving for a DA encoder with 14 x 14 tokens."""
+"""Reversible regular or grouped block interleaving for DA's 14 x 14 tokens."""
 from numbers import Integral
 
 import torch
@@ -15,32 +15,90 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
+def _layout(blocks, phases, grouped):
+    """Partition the padded block axis, with the same real-block counts as regular phases."""
+    width = _ceil(blocks, phases)
+    if not grouped or width == 1:
+        return [1] * width, [list(range(p, phases * width, phases)) for p in range(phases)]
+    sizes = [2] * (width // 2)
+    sizes[len(sizes) // 2] += width % 2
+    rows = [[] for _ in range(phases)]
+    start, pad = 0, blocks
+    for size in sizes:
+        # The final group may be incomplete. Spread padding over the last phases,
+        # so a short crop never wastes a whole phase when each could see real data.
+        base, extra = divmod(min(blocks - start, size * phases), phases)
+        for p, row in enumerate(rows):
+            n = base + (p < extra)
+            row.extend(range(start, start + n))
+            start += n
+            if n < size:  # at most phases-1 pad blocks in the entire axis
+                row.append(pad)
+                pad += 1
+    return sizes, rows
+
+
+def _adjacency(rows, blocks):
+    """Fraction of within-phase block transitions that preserve physical adjacency."""
+    valid = adjacent = 0
+    for row in rows:
+        for a, b in zip(row, row[1:]):
+            if b < blocks:
+                valid += 1
+                adjacent += b == a + 1
+    return adjacent / valid if valid else None
+
+
 class BlockPhase:
-    """Phase py*gx + px collects intact blocks (i*gy + py, j*gx + px).
+    """Phase py*gx + px selects the Cartesian product of two ordered block lists.
 
     The crop's top left pixel defines the block and token origins. The full
     sensor origin is only added when returning absolute pixel coordinates.
     """
     token = 14
 
-    def __init__(self, hw, block_hw, grid_xy):
+    def __init__(self, hw, block_hw, grid_xy, grouped=False):
         h, w = self.hw = _pair('hw', hw)
         bh, bw = self.block_hw = _pair('block_hw', block_hw)
         gx, gy = self.grid_xy = _pair('grid_xy', grid_xy)
+        if type(grouped) is not bool:
+            raise ValueError(f'grouped_sampling must be True or False, got {grouped!r}')
+        self.grouped = grouped
         if bh % self.token or bw % self.token:
             raise ValueError(f'block_hw must be multiples of {self.token}, got {self.block_hw}')
         self.count = gx * gy
         ph, pw = self.part_hw = (_ceil(h, gy * bh) * bh, _ceil(w, gx * bw) * bw)
         self.padded_hw = (ph * gy, pw * gx)
         self.token_hw = (_ceil(h, self.token), _ceil(w, self.token))
-        self.active = [py * gx + px for py in range(min(gy, _ceil(h, bh)))
-                       for px in range(min(gx, _ceil(w, bw)))]
+        ny, nx = self.real_blocks_hw = (_ceil(h, bh), _ceil(w, bw))
+        self.y_groups, self.y_blocks = _layout(ny, gy, grouped)
+        self.x_groups, self.x_blocks = _layout(nx, gx, grouped)
+        self.active = [py * gx + px for py in range(min(gy, ny)) for px in range(min(gx, nx))]
+        self._axis_cache = {}
 
     def summary(self):
+        ny, nx = self.real_blocks_hw
         return dict(hw=list(self.hw), block_hw=list(self.block_hw), grid_xy=list(self.grid_xy),
                     part_hw=list(self.part_hw), padded_hw=list(self.padded_hw),
                     pad_bottom_right=[a - b for a, b in zip(self.padded_hw, self.hw)],
+                    grouped_sampling=self.grouped, group_sizes_yx=[self.y_groups, self.x_groups],
+                    phase0_block_indices_yx=[self.y_blocks[0], self.x_blocks[0]],
+                    adjacent_block_fraction_yx=[_adjacency(self.y_blocks, ny), _adjacency(self.x_blocks, nx)],
                     token_hw=list(self.token_hw), count=self.count, active=self.active.copy())
+
+    def _group_axes(self, device, unit):
+        # Reuse small 1D tables across all phase micro-batches. A table is shared
+        # by gather and coords, while token_indices uses the exact same block order.
+        key = (device, unit)
+        if key not in self._axis_cache:
+            def index(rows, side):
+                ids = torch.tensor(rows, device=device, dtype=torch.long)
+                stride = side // unit
+                offsets = torch.arange(stride, device=device)
+                return (ids[:, :, None] * stride + offsets).flatten(1)
+            self._axis_cache[key] = (index(self.y_blocks, self.block_hw[0]),
+                                     index(self.x_blocks, self.block_hw[1]))
+        return self._axis_cache[key]
 
     def _axes(self, ids, device, unit=1):
         """Broadcastable source indices. Storage scales with B*(part_h+part_w)."""
@@ -59,6 +117,9 @@ class BlockPhase:
                 raise ValueError(f'phase ids must be integers in [0, {self.count}), got {ids!r}')
             ids = torch.tensor(ids, device=device, dtype=torch.long)
         gx, gy = self.grid_xy
+        if self.grouped:
+            y, x = self._group_axes(ids.device, unit)
+            return y.index_select(0, ids // gx)[:, :, None], x.index_select(0, ids % gx)[:, None, :]
         bh, bw = (n // unit for n in self.block_hw)
         ph, pw = (n // unit for n in self.part_hw)
         y = torch.arange(ph, device=device)
@@ -94,6 +155,13 @@ class BlockPhase:
         bh, bw = self.block_hw
         ph, pw = self.part_hw
         blocks = parts.reshape(gy, gx, ph // bh, bh, pw // bw, bw)
+        if self.grouped:
+            # Invert at block resolution, avoiding an H x W tensor of 64-bit indices.
+            iy = torch.tensor(self.y_blocks, device=parts.device).flatten().argsort()[:, None]
+            ix = torch.tensor(self.x_blocks, device=parts.device).flatten().argsort()[None, :]
+            ny, nx = ph // bh, pw // bw
+            ordered = blocks.transpose(3, 4)[iy // ny, ix // nx, iy % ny, ix % nx]
+            return ordered.transpose(1, 2).reshape(self.padded_hw)[:h, :w]
         return blocks.permute(2, 0, 3, 4, 1, 5).reshape(self.padded_hw)[:h, :w]
 
     def token_indices(self, ids, device):

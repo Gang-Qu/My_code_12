@@ -21,27 +21,31 @@ def _preview(y, sub, plan, path):
     src, part = draw(y, (1024,760)), draw(sub, (760,760))
     h, w = plan.hw
     bh, bw = plan.block_hw
-    gx, gy = plan.grid_xy
     pen = ImageDraw.Draw(src)
-    for row in range(0, h, bh*gy):
-        for col in range(0, w, bw*gx):
+    for i in plan.y_blocks[0]:
+        for j in plan.x_blocks[0]:
+            row, col = i * bh, j * bw
+            if row >= h or col >= w:
+                continue
             left, top = int(col*src.width/w), int(row*src.height/h)
             right = min(src.width-1, max(left, int((col+bw)*src.width/w)-1))
             bottom = min(src.height-1, max(top, int((row+bh)*src.height/h)-1))
             pen.rectangle((left, top, right, bottom), outline=(73,255,160))
-    canvas = Image.new('RGB', (src.width+part.width+36, max(src.height,part.height)+46), (23,27,36))
+    src_width = max(340, src.width)
+    canvas = Image.new('RGB', (src_width+max(200, part.width)+36, max(src.height,part.height)+46), (23,27,36))
     canvas.paste(src, (12,34))
-    canvas.paste(part, (src.width+24,34))
+    canvas.paste(part, (src_width+24,34))
     pen = ImageDraw.Draw(canvas)
-    pen.text((12,9), f'Sensor ROI | phase 0 | {bh} x {bw} blocks', fill='white')
-    pen.text((src.width+24,9), f'Packed | {plan.part_hw[0]} x {plan.part_hw[1]}', fill='white')
+    method = 'grouped' if plan.grouped else 'regular'
+    pen.text((12,9), f'Sensor ROI | phase 0 | {bh} x {bw} blocks | {method}', fill='white')
+    pen.text((src_width+24,9), f'Packed | {plan.part_hw[0]} x {plan.part_hw[1]}', fill='white')
     canvas.save(path)
 
 
 def audit(frame, c, folder):
     folder.mkdir(parents=True, exist_ok=True)
     src = torch.as_tensor(frame['y'], dtype=torch.float32)
-    plan = BlockPhase(src.shape, c['block_hw'], c['grid_xy'])
+    plan = BlockPhase(src.shape, c['block_hw'], c['grid_xy'], grouped=c.get('grouped_sampling', False))
     parts = plan.gather(src, range(plan.count))
     if not torch.equal(plan.restore(parts), src):
         raise RuntimeError('Pixel round-trip failed. Check invalid measurements and phase mapping.')
@@ -56,5 +60,5 @@ def audit(frame, c, folder):
                    stage2_layout_tokens=decode_plan(plan.token_hw,c))
     (folder/'sampling.json').write_text(json.dumps(details, indent=2, ensure_ascii=False), encoding='utf-8')
     _preview(src.numpy(), parts[0].numpy(), plan, folder/'sampling.png')
-    print(f"[sampling] {folder.name}: {plan.hw} -> {len(plan.active)}/{plan.count} x {plan.part_hw}"
+    print(f"[sampling] {folder.name} grouped={plan.grouped}: {plan.hw} -> {len(plan.active)}/{plan.count} x {plan.part_hw}"
           f" -> {plan.hw}, exact. {th} x {tw} physical tokens.", flush=True)

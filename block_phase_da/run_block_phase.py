@@ -22,8 +22,8 @@ from block_phase_da.weights import load_da
 
 SETTINGS = dict(
     mode='sim',                # sim / real / both / train / check（只查输入和采样，无需权重）
-    stage=1,                   # 1 在 Phase 子图解码，2 在原图 token 邻域解码
-    compare_stages=True,       # 测试时用相同权重同时评估 1 和 2。训练只更新 stage 对应的输出
+    stage=2,                   # 1 在 Phase 子图解码，2 在原图 token 邻域解码
+    compare_stages=False,      # True 仅额外评估另一种解码，训练只更新 stage 指定的一路
     checkpoint=r'D:\reconstruction\tiles\best.pt',
     resume=False,              # 跨阶段迁移保持 False。True 仅用于同阶段、同配置断点续训
     train_y=r'D:\dataset\train\linear', train_depth=r'D:\dataset\train\depth_gt',
@@ -31,10 +31,13 @@ SETTINGS = dict(
     real_dir=r'D:\dataset\real', output=str(HERE/'runs'),
     block_hw=[56,56],          # 连续采样小块高、宽，必须为 14 的倍数
     grid_xy=[9,6],             # 横向 9 相、纵向 6 相。注意先 x 后 y
-    phase_micro_batch=1,       # 每次一起送到 DINO 的完整子图数
-    decode_hw=[560,784], decode_overlap_hw=[112,112],  # 仅第二阶段，单位为原图像素
-    decode_micro_batch=1, checkpoint_activations=True,
-    device='auto', precision='float32', attention_backend='sdpa',  # CUDA 可选 bfloat16、float16
+    grouped_sampling=True,     # True 相邻小块成组交错；False 恢复原版逐块交错。训练、测试保持相同
+    random_local_decode=True,  # 仅 Stage 2 训练随机选窗，False 每步全图解码。测试、实拍始终全图
+    train_decode_windows=12,   # 每帧无放回抽取的有效 DPT 窗口上限，不是 Phase 数或微批次大小
+    phase_micro_batch=4,       # 每次一起送到 DINO 的完整子图数
+    decode_hw=[714,882], decode_overlap_hw=[112,112],  # 仅第二阶段，单位为原图像素
+    decode_micro_batch=2, checkpoint_activations=True,
+    device='auto', precision='auto', attention_backend='sdpa',  # 支持 BF16 的 CUDA 用 bfloat16，其余 float32
     encoder='vits', da_model_type='metric', metric_max_depth=20., use_coordinate_prior=True,
     train_da='decoder',        # decoder 微调 DPT，all 同时微调编码器和坐标层。frozen 仅推理
     epochs=20, seed=41, train_prefetch=True, lr_encoder=1.e-6, lr_decoder=5.e-6,
@@ -64,7 +67,8 @@ def _validate(c):
         raise ValueError(f"Invalid mode={c['mode']!r}")
     if type(c['stage']) is not int or c['stage'] not in (1,2):
         raise ValueError(f"stage must be 1 or 2, got {c['stage']!r}")
-    for k in ('compare_stages','resume','checkpoint_activations','train_prefetch'):
+    for k in ('compare_stages','resume','checkpoint_activations','train_prefetch',
+              'grouped_sampling','random_local_decode'):
         if type(c[k]) is not bool:
             raise ValueError(f'{k} must be a boolean, got {c[k]!r}')
     if c['resume'] and c['mode'] != 'train':
@@ -76,7 +80,7 @@ def _validate(c):
     if not 0 < c['depth_min'] < c['depth_max'] < float('inf'):
         raise ValueError('Need 0 < depth_min < depth_max')
     train_depth_threshold(c)
-    for k in ('phase_micro_batch','decode_micro_batch','epochs','save_every','train_eval_max_frames',
+    for k in ('phase_micro_batch','decode_micro_batch','train_decode_windows','epochs','save_every','train_eval_max_frames',
               'train_save_every','real_every','train_eval_every'):
         if k=='train_eval_max_frames' and c[k] is None:
             continue
@@ -86,22 +90,26 @@ def _validate(c):
     for k in ('lr_encoder','lr_decoder','grad_clip','depth_l1_weight','depth_edge_weight','weight_decay'):
         if not 0 <= c[k] < float('inf') or (not c[k] and k not in ('weight_decay','depth_edge_weight')):
             raise ValueError(f'Invalid {k}={c[k]!r}')
-    BlockPhase((1,1), c['block_hw'], c['grid_xy'])
+    BlockPhase((1,1), c['block_hw'], c['grid_xy'], grouped=c['grouped_sampling'])
     decode_plan((1,1), c)
-    if c['precision'] not in ('float32','float16','bfloat16'):
-        raise ValueError("precision must be float32, bfloat16 or float16")
+    if c['precision'] not in ('auto','float32','float16','bfloat16'):
+        raise ValueError("precision must be auto, float32, bfloat16 or float16")
 
 
 def _device(c):
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(dev if c['device']=='auto' else c['device'])
     if device.type == 'cpu':
+        if c['precision']=='auto':
+            c['precision']='float32'
         if c['precision'] != 'float32':
             raise ValueError('Set precision=float32 for CPU testing')
     elif device.type != 'cuda' or not torch.cuda.is_available():
         raise ValueError(f'Device unavailable: {device}. Select cpu or available cuda.')
     else:
         with torch.cuda.device(device):
+            if c['precision']=='auto':
+                c['precision']='bfloat16' if torch.cuda.is_bf16_supported() else 'float32'
             if c['precision']=='bfloat16' and not torch.cuda.is_bf16_supported():
                 raise ValueError('This GPU does not support bfloat16')
     return device
@@ -117,6 +125,13 @@ def run(settings=None):
              phase_arch='legacy', phase_mask_mode='regular', psf_texture_weight=0.)
     _validate(c)
     mode = c['mode']
+    if mode != 'check':
+        device = _device(c)
+        strategy = (f"random up to {c['train_decode_windows']} valid windows"
+                    if mode == 'train' and c['stage'] == 2 and c['random_local_decode']
+                    else 'full')
+        print(f"[config] {device} {c['precision']}, stage={c['stage']}, grouped={c['grouped_sampling']}, "
+              f"decode={strategy}, evaluation=full", flush=True)
     torch.manual_seed(c['seed'])
     def inputs(split):
         cfg = c if mode == 'train' else dict(c, train_y=None, train_depth=None)
@@ -140,7 +155,6 @@ def run(settings=None):
             audit(read_frame(c, split, pairs[0]), c, out/'sampling'/split)
     if mode == 'check':
         return out
-    device = _device(c)
     net, arch, report, state = load_da(c, device)
     _json(out/'weight_load.json', report)
     if mode == 'train':
