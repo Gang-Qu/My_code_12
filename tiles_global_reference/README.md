@@ -2,7 +2,43 @@
 
 [run_reference.py](run_reference.py) 是统一入口。保留 My_code_12 的目录结构，沿用[根目录依赖](../requirements.txt)和能运行原 Tiles 的 PyTorch 环境。可直接在 IDE 里改脚本顶部的 `SETTINGS` 后运行。所有新增文件都在本目录，原来的训练、评估和实拍脚本可以继续独立使用。
 
-## 最短使用流程
+## 每步读多少块
+
+训练先读一张完整测量及其真值，或按 `center_crop_hw` 取共同 ROI。读取整帧与把所有窗口同时送进网络是两件事。默认每张训练图每轮抽一组，`train_batches_per_frame` 增加组数时会重新取样。`tile_accum_steps` 决定累积几组梯度再更新一次参数。
+
+| 模式 | 每组大窗 | 每组全场小块 | 每组直接预测的区域 |
+|---|---:|---:|---|
+| `tiles` | 默认 2，受 `batch_size` 控制 | 128 | 2 个大窗 |
+| `joint` | `quad` 通常 4，`pair` 通常 2 | 128 | 相邻大窗，另有整帧低分辨率灰度概览监督 |
+| `reference_only` | 0 | 128 | 全部 128 个小块 |
+
+前两种模式默认 `tile_micro_batch=2`，即 DA 每次最多处理 2 个大窗，同组共享小块特征。边界、有效真值分布和实际 ROI 尺寸可能减少可用大窗数。`use_references=False` 可在这两种模式关闭参考。原 Tiles 的 `use_global_depth` 若开启还会处理缩小的全场图。在每轮首组查看 `[sampling]`，在 history.jsonl 中查看每轮大窗和小块的实际数量范围。整帧预测只在预览、验证和实拍时执行，训练损失不依赖整图拼接。
+
+## 独立小块模式
+
+在 [run_reference.py](run_reference.py) 顶部修改以下设置，其他路径及保存设置沿用现有入口。
+
+```python
+mode='train',
+pipeline='reference_only',
+checkpoint='',                # 从头训练。迁移时填旧方案 E 的完整 .pt
+resume=False,
+use_references=True,
+compare_without_references=False,
+reference_grid_hw=[8,16],
+reference_patch_hw=[112,112],
+reference_overlap_hw=None,    # 推理默认各重叠 1/4，即 [28,28]
+reference_inference_batch=64,
+```
+
+- **训练**。全场划分为 8×16 个合法起点区间，每个区间随机取一块。128 块同时进入同一个小块编码器。每块保留原始像元邻域、有效掩码及绝对坐标，编码后生成一组 128 个向量，利用注意力在块之间传递信息。用上下文向量调制每块深层特征，与本块 1/4、1/2 尺度特征和测量逐层融合，直接输出 `[128,112,112]` 米制深度，输出范围由 `depth_min`、`depth_max` 决定。没有拼接远隔块来制造人工邻接。ROI 较小时，按合法起点数量减少采样，避免重复输入同一位置。
+- **监督与显存**。只与原位置的真值计算米制 L1 和梯度差，不跨随机块比较边缘。无有效真值的组不更新。大窗重叠与区域损失自动关闭，物理项默认为零，若开启须确保物理 ROI 连同 PSF 边缘能放进小块。编码和注意力使用 `lr_reference`，调制与解码使用 `lr_head`。显存不足时可将 `reference_grid_hw` 改为 `[8,8]` 或开启 `checkpoint_tiles`。原 `batch_size`、`layout`、`train_tiles`、`tile_micro_batch` 不控制独立模式的分块数量。
+- **整图重建**。默认 128 块即使不重叠也只覆盖 3672×5496 的约 7.96%。预览和测试先用同一个编码器生成固定的 128 个参考向量，然后用 112×112 小块遍历全图。步长 84，末窗贴边，合计 44×66=2904 个待解码小块。默认每次解码 64 块，共享全场参考，重叠位置用归一化余弦权重融合，保留输入分辨率。不使用 DA、大窗、Phase 或 Joint。整图输出沿用原测试指标、实拍校正、PNG、米制 TIFF 和可选的 NPZ。
+- **权重**。默认独立网络有 384,105 个参数。已有方案 E 的训练权重可迁移 `encoder.*`，其余模块需要训练。普通 DA、原 Tiles 和旧 Joint 权重没有该编码器，不能用于独立模型。评估时填独立模式训练得到的 best.pt 并设置 `mode='sim'`、`'real'` 或 `'both'`，支持 `pipeline='auto'`。测试恢复训练时的网格和块尺寸，可用 `reference_overlap_hw` 覆盖推理重叠。断点续训沿用下述规则。
+
+独立模式检验小片区散斑与稀疏全场上下文能否支撑估深。与原双分支对照时，视野、模型容量和预训练条件也发生了变化。建议比较已知距离的实拍 ROI、仿真分距离误差和重叠区域一致性。接缝变少本身无法证明深度精度提高。
+
+## 旧 Tiles 与 Joint 的最短使用流程
 
 1. 首次训练设置 `mode='train'`、`pipeline='auto'`、`resume=False`。将 `checkpoint` 指向已有的连续窗口 Tiles DA 或 tiles_region_joint 的完整 .pt。填写 `train_y`、`train_depth`、`val_y` 和 `val_depth`。测量与米制真值同名同尺寸，训练与验证分开。
 2. 建议先用少量样本运行 1 轮，确认窗口、量程、输出图及参数量。训练时默认微调 DA 解码器和参考模块。若要单独检验参考块，设 `train_tiles='frozen'`、`train_joint_head=False`，先锁住所有旧参数。旧权重刚加载时参考贡献为零，直接推理不会自动改善接缝。

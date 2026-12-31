@@ -170,7 +170,9 @@ def evaluate(net, c, device, pairs, split, folder, save, *, epoch=0, max_frames=
                 continue
         elif not mask.any():
             raise ValueError(f"{frame['name']}: real ROI has no valid measurement pixels")
-        print(f"[{split} {index}/{len(pairs)}] {frame['name']} {mask.shape}", flush=True)
+        rows,cols = tile_plan(mask.shape,c)['grid_hw']
+        print(f"[{split} {index}/{len(pairs)}] {frame['name']} {mask.shape} "
+              f"reconstruction={rows}x{cols} ({rows*cols} windows)", flush=True)
         z = main.add(net, device, frame, mask)
         if baseline is not None:
             off = baseline.add(net, device, frame, mask)

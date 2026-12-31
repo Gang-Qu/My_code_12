@@ -1,4 +1,4 @@
-"""Train one DA reconstruction with shared, image-specific native-scale evidence."""
+"""Native Tiles DA with shared evidence, or a standalone native-patch decoder."""
 from pathlib import Path
 import random
 from time import perf_counter
@@ -21,6 +21,7 @@ from tiles_region_joint.run_tiles import MODEL_KEYS, _clear, _log, _save
 from .evaluation import evaluate
 from .frames import training_frames
 from .network import ReferenceTiles, predict
+from . import reference_only
 from .weights import build_base, load_base
 
 VERSION = 'tiles-global-reference-v1'
@@ -31,15 +32,71 @@ RESTORE = MODEL_KEYS + REFERENCE + GLOBAL + ('pipeline',)
 RESUME = ('train_tiles','train_joint_head','use_references','lr_scheduler','plateau_metric','precision')
 
 
+def _geometry(c):
+    keys = reference_only.GEOMETRY if c['pipeline']=='reference_only' else RESTORE
+    return {k:c[k] for k in keys}
+
+
+def _small_model(c,path,ck):
+    version = ck.get('version')
+    trained = version == reference_only.VERSION
+    if c['pipeline'] not in ('auto','reference_only'):
+        raise ValueError('A reference_only checkpoint needs pipeline=auto or reference_only')
+    if not trained and (c['resume'] or c['mode']!='train'):
+        raise ValueError('Standalone inference/resume needs a trained reference_only checkpoint')
+    if ck and version not in (VERSION,reference_only.VERSION):
+        raise ValueError("No patch encoder in pure DA/Tiles/Joint weights. For reference_only training "
+                         "set checkpoint='' or provide a tiles_global_reference checkpoint.")
+    kind = 'reference_only' if trained else 'reference' if ck else 'scratch'
+    if c['weights_kind'] not in ('auto',kind):
+        raise ValueError(f"weights_kind={c['weights_kind']} conflicts with {kind}")
+    c['pipeline'] = 'reference_only'
+    if trained:
+        if ck.get('geometry',{}).get('pipeline') != 'reference_only':
+            raise ValueError('Invalid reference_only checkpoint geometry')
+        for key in reference_only.GEOMETRY:
+            if key=='reference_overlap_hw' and c[key] is not None and not c['resume']:
+                continue
+            c[key] = ck['geometry'][key]
+    reference_only.configure(c)
+    weights = ck.get('model',{})
+    if ck and (not isinstance(weights,dict) or 'encoder.token.0.weight' not in weights):
+        raise ValueError('Missing model.encoder.token.0.weight in patch encoder checkpoint')
+    dim = weights['encoder.token.0.weight'].shape[0] if ck else 384
+    net = reference_only.ReferenceOnly(c,dim)
+    reasons = []
+    skipped = 0
+    if trained:
+        report = load_matching_tensors(net,weights,strict=True,source=str(path))
+    elif ck:
+        enc = {k[len('encoder.'):]:v for k,v in weights.items() if k.startswith('encoder.')}
+        skipped = sum(v.numel() for k,v in weights.items() if not k.startswith('encoder.'))
+        report = load_matching_tensors(net.encoder,enc,strict=True,source=str(path)+' [encoder]')
+        reasons.append('仅迁移方案 E 小块编码器。跳过旧大窗、Joint 和 DA 注入层，新注意力和解码头需训练')
+    else:
+        report = dict(loaded_numel=0)
+        reasons.append('未指定权重，独立小块网络从头训练')
+    report.update(source=str(path.resolve()) if ck else None,weights_kind=kind,pipeline=c['pipeline'],
+                  skipped_source_numel=skipped,reasons=reasons)
+    return net,report
+
+
 def restore(c, device):
     path = Path(c['checkpoint'] or '').expanduser()
-    if not path.is_file():
+    scratch = c['pipeline']=='reference_only' and not c['checkpoint']
+    if not scratch and not path.is_file():
         raise FileNotFoundError(f"checkpoint={str(path)!r}: set an existing Tiles, Joint, DA or reference file")
-    ck = torch.load(path, map_location='cpu', weights_only=True)
+    ck = {} if scratch else torch.load(path, map_location='cpu', weights_only=True)
+    if not scratch and (not isinstance(ck,dict) or not ck):
+        raise ValueError(f'{path}: expected a nonempty checkpoint dictionary')
+    small = c['pipeline']=='reference_only' or ck.get('version')==reference_only.VERSION
     current = ck.get('version') == VERSION
-    if c['resume'] and not current:
+    if c['resume'] and not (current or small):
         raise ValueError('Use resume=False for old checkpoints. Only a reference training run can resume.')
-    if current:
+    if small:
+        net, report = _small_model(c,path,ck)
+        arch = {}
+    elif current:
         if c['weights_kind'] not in ('auto','reference') or c['pipeline'] not in ('auto',ck['geometry']['pipeline']):
             raise ValueError('Checkpoint type or pipeline conflicts with trained reference model. Use auto.')
         arch = ck['tiles_config']
@@ -64,12 +121,12 @@ def restore(c, device):
         report['reasons'].append('旧模型没有参考块编码和交叉注意力参数，门控初始化为零')
     if c['w_region'] is None:
         c['w_region'] = .20 if net.joint else 0.
-    if not net.joint:
+    if not small and not net.joint:
         previous = [arch.get(k) for k in ('depth_min','depth_max')]
         requested = [c['depth_min'],c['depth_max']]
         if None not in previous and previous != requested:
             print(f'[range] 旧权重监督范围 {previous} m，本次按 {requested} m 筛选真值。',flush=True)
-    if arch.get('da_model_type','metric') == 'metric' and c['depth_max'] > arch['metric_max_depth']:
+    if not small and arch.get('da_model_type','metric') == 'metric' and c['depth_max'] > arch['metric_max_depth']:
         print(f"[range] 当前 depth_max={c['depth_max']} 超出 DA 米制头上限 {arch['metric_max_depth']} m。",flush=True)
     if c['resume']:
         for key in RESUME:
@@ -80,20 +137,28 @@ def restore(c, device):
     active = sum(p.numel() for p in net.parameters() if p.requires_grad)
     missing = total-report['loaded_numel']
     report.update(trainable_numel=active,total_numel=total,skipped_numel=missing,new_numel=missing,
-                  geometry={k:c[k] for k in RESTORE})
+                  geometry=_geometry(c))
     print(f"[reference] {c['pipeline']} | 已加载 {report['loaded_numel']:,}/{total:,} 参数 (numel)，"
           f"新增 {missing:,}，源端跳过 {report['skipped_source_numel']:,}，可训练 {active:,}。"
           f"{'。'.join(report['reasons'])}",flush=True)
-    print(f"[geometry] tile={c['tile_hw']}, overlap={c['overlap_hw']}, references={c['use_references']}, "
-          f"grid={c['reference_grid_hw']}, patch={c['reference_patch_hw']}, blocks={c['reference_layers']}",
-          flush=True)
-    if not current and c['use_references']:
+    print('[geometry]',_geometry(c),flush=True)
+    if small:
+        print('[reference_only] 仅小块。无大窗、DA 或 Joint。训练数量由 reference_grid_hw 决定，'
+              '自动关闭配对重叠和区域损失。',flush=True)
+    elif not current and c['use_references']:
         print('[init] 参考门控为零。直接推理用于对照，需训练才能使用新的全场信息。',flush=True)
     state = ck['trainer'] if c['resume'] else None
     return net.to(device),arch,report,state
 
 
 def _optimizer(net,c):
+    if c['pipeline']=='reference_only':
+        core = list(net.encoder.parameters()) + list(net.context.parameters())
+        ids = {id(p) for p in core}
+        head = [p for p in net.parameters() if id(p) not in ids]
+        return torch.optim.AdamW([dict(name='reference',params=core,lr=c['lr_reference']),
+                                  dict(name='head',params=head,lr=c['lr_head'])],
+                                 weight_decay=c['weight_decay'])
     enc = set(net.tiles.da.pretrained.parameters())
     if net.tiles.coord_embed is not None:
         enc.update(net.tiles.coord_embed.parameters())
@@ -111,7 +176,11 @@ def _optimizer(net,c):
 
 
 def _groups(net,valid,c,epoch,index):
-    if net.joint:
+    if c['pipeline']=='reference_only':
+        for group in range(c['train_batches_per_frame']):
+            seed = int(np.random.SeedSequence([c['seed'],epoch,index,group]).generate_state(1)[0])
+            yield reference_only.field_starts(valid.shape,c,seed),[]
+    elif net.joint:
         yield from training_groups(valid,c,epoch,index)
     else:
         for starts in training_windows(valid,c,epoch,index):
@@ -128,7 +197,11 @@ def objective(net, f, tensors, starts, edges, c, seed, op=None, clear=None):
     # Joint controls autocast inside its DA call. Keep graph solving and loss reductions in FP32.
     with torch.autocast(y.device.type,dtype=getattr(torch,c['precision']),
                         enabled=not net.joint and c['precision']!='float32'):
-        pred,prior,scene,coarse = net(y,measured,origin,sensor,starts,edges,seed)
+        if c['pipeline']=='reference_only':
+            pred = net.training_patches(y,measured,starts,size,origin,sensor)
+            prior = scene = coarse = None
+        else:
+            pred,prior,scene,coarse = net(y,measured,origin,sensor,starts,edges,seed)
     pred = pred.float()
     terms = loss_terms(pred,target,ok,c)
     zero = pred.new_zeros(())
@@ -192,6 +265,9 @@ def _epoch(net,c,device,pairs,out,epoch,opt,scaler,op):
     random.Random(c['seed']+epoch).shuffle(order)
     sums = {}
     step = pending = rois = skipped = 0
+    empty_groups = 0
+    small = c['pipeline']=='reference_only'
+    counts = []
     opt.zero_grad(set_to_none=True)
     for count,(index,f) in enumerate(training_frames(c,pairs,order),1):
         if f['coverage_percent'] <= 0 or f['coverage_percent'] < train_depth_threshold(c):
@@ -200,6 +276,17 @@ def _epoch(net,c,device,pairs,out,epoch,opt,scaler,op):
         tensors = tuple(torch.as_tensor(f[k],device=device) for k in ('y','measurement_valid','gt','valid'))
         clear = None
         for group,(starts,edges) in enumerate(_groups(net,f['valid'],c,epoch,index)):
+            if small:
+                h,w = c['reference_patch_hw']
+                if not any(f['valid'][r:r+h,s:s+w].any() for r,s in starts):
+                    empty_groups += 1
+                    continue
+            refs = int(np.prod(c['reference_grid_hw'])) if c['use_references'] else 0
+            counts.append((0,len(starts)) if small else (len(starts),refs))
+            if not step:
+                print(f"[sampling] frame={tuple(f['y'].shape)} large_windows={counts[-1][0]} "
+                      f"small_patches={counts[-1][1]} supervised_patches={len(starts)} "
+                      f"groups_per_frame={c['train_batches_per_frame']}",flush=True)
             seed = int(np.random.SeedSequence([c['seed'],epoch,index,group]).generate_state(1)[0])
             physics = op is not None and step % c['physics_every']==0
             if physics and clear is None:
@@ -223,14 +310,20 @@ def _epoch(net,c,device,pairs,out,epoch,opt,scaler,op):
                 _preview(net,c,device,out,f,epoch,step)
         del tensors,clear,f
     print()
+    if not step and empty_groups:
+        raise ValueError('No sampled small patch had valid supervision. Check ROI, GT units and masks, '
+                         'or increase reference_grid_hw / train_batches_per_frame.')
     if not step:
         raise ValueError('No supervised windows. Check training depth units, ROI and min_train_depth_percent.')
     if pending:
         _step(net,opt,scaler,pending,c)
     if op is not None and not rois:
         print('[physics] No usable physical ROI. Run physics_check to verify optical inputs.')
-    return dict(steps=step,skipped_frames=skipped,physics_rois=rois,
-                gate_mean_abs={k:v.gate.detach().abs().mean().item() for k,v in net.cross.items()},
+    gates = {'patch_context':net.context} if small else net.cross
+    return dict(steps=step,skipped_frames=skipped,physics_rois=rois,empty_groups=empty_groups,
+                min_large_windows=min(a for a,b in counts),max_large_windows=max(a for a,b in counts),
+                min_small_patches=min(b for a,b in counts),max_small_patches=max(b for a,b in counts),
+                gate_mean_abs={k:v.gate.detach().abs().mean().item() for k,v in gates.items()},
                 **{k:v/step for k,v in sums.items()})
 
 
@@ -268,8 +361,11 @@ def train(net,arch,c,device,pairs,sim,real,out,state,op):
                        cpu_rng=torch.get_rng_state(),
                        gpu_rng=torch.cuda.get_rng_state(device) if device.type=='cuda' else None,
                        **{k:c[k] for k in RESUME})
-        ck = dict(version=VERSION,tiles_config=arch,geometry={k:c[k] for k in RESTORE},
-                  model=net.state_dict(),trainer=trainer)
+        ck = dict(geometry=_geometry(c),model=net.state_dict(),trainer=trainer)
+        if c['pipeline']=='reference_only':
+            ck.update(version=reference_only.VERSION)
+        else:
+            ck.update(version=VERSION,tiles_config=arch)
         _save(out/(tag+'.pt'),ck)
         if improved:
             _save(out/'best.pt',ck)

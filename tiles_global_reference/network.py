@@ -23,12 +23,21 @@ class PatchEncoder(nn.Module):
         self.token = nn.Sequential(nn.Linear(64, dim), nn.LayerNorm(dim))
         self.position = nn.Sequential(nn.Linear(2, 32), nn.GELU(), nn.Linear(32, dim))
 
-    def forward(self, patches, xy):
-        features = self.spatial(patches)
+    def forward(self, patches, xy, *, pyramid=False):
+        if pyramid:
+            features = patches
+            skips = []
+            for i, layer in enumerate(self.spatial):
+                features = layer(features)
+                if i in (2,5):
+                    skips.append(features)
+        else:
+            features = self.spatial(patches)
         mask = F.adaptive_avg_pool2d(patches[:, 1:2], features.shape[-2:])
         mass = mask.sum((-2, -1))
         pooled = (features.float() * mask).sum((-2, -1)) / mass.clamp_min(1.e-6)
-        return self.token(pooled) + self.position(xy), mass[:, 0] > 0
+        result = self.token(pooled) + self.position(xy), mass[:, 0] > 0
+        return (*result, *skips, features) if pyramid else result
 
 
 class CrossAttention(nn.Module):
@@ -162,6 +171,11 @@ def predict(net, frame, c, device, *, controls=False, enabled=True):
         raise ValueError('Call net.eval() before deterministic inference')
     origin, sensor = frame['origin_yx'], frame['sensor_hw']
     y, valid = (torch.as_tensor(frame[k],device=device) for k in ('y','measurement_valid'))
+    if c['pipeline'] == 'reference_only':
+        if not enabled or controls:
+            raise ValueError('reference_only requires its small patches and has no Joint outputs')
+        z, report = net.reconstruct(y,valid,origin,sensor)
+        return z.cpu().numpy(), report, None
     with torch.autocast(y.device.type, dtype=getattr(torch,c['precision']), enabled=c['precision']!='float32'):
         memory = net.memory(y,valid,origin,sensor) if enabled and c['use_references'] else None
     with net.condition(memory):

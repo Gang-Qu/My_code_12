@@ -15,6 +15,19 @@ def _starts(index, size, patch, count, generator):
     return lo + (u * width).long().minimum(width - 1)
 
 
+def stratified_starts(hw, grid_hw, patch_hw, device, seed=None):
+    """Return [M,2] top-left indices. A seed draws positions, None uses centres."""
+    generator = None
+    if seed is not None:
+        if type(seed) is not int or not 0 <= seed < 2**64:
+            raise ValueError("seed must be None or an unsigned 64-bit integer")
+        generator = torch.Generator(device=device).manual_seed(seed)
+    gh, gw = grid_hw
+    idx = torch.arange(gh * gw, device=device)
+    return torch.stack([_starts(cell,hw[a],patch_hw[a],grid_hw[a],generator)
+                        for a,cell in enumerate((idx // gw,idx % gw))],1)
+
+
 def sample_references(y, valid, origin_yx, sensor_hw, grid_hw, patch_hw, *, seed=None):
     """Return [M,2,ph,pw] (intensity, validity) and [M,2] sensor (y,x) in [-1,1].
 
@@ -35,18 +48,11 @@ def sample_references(y, valid, origin_yx, sensor_hw, grid_hw, patch_hw, *, seed
             raise ValueError(f"{name}={pair!r} must contain two integers >= {low}")
     if any(a+n > full for a, n, full in zip(origin_yx, y.shape, sensor_hw)):
         raise ValueError(f"origin_yx={origin_yx}, ROI={tuple(y.shape)} exceeds sensor_hw={sensor_hw}")
-    generator = None
-    if seed is not None:
-        if type(seed) is not int or not 0 <= seed < 2**64:
-            raise ValueError("seed must be None or an unsigned 64-bit integer")
-        generator = torch.Generator(device=y.device).manual_seed(seed)
-
-    gh, gw = grid_hw
-    idx = torch.arange(gh * gw, device=y.device)
+    starts = stratified_starts(y.shape,grid_hw,patch_hw,y.device,seed)
     indices, centres = [], []
-    for axis, cell in enumerate((idx // gw, idx % gw)):
+    for axis in range(2):
         n, p = y.shape[axis], patch_hw[axis]
-        start = _starts(cell, n, p, grid_hw[axis], generator)
+        start = starts[:,axis]
         indices.append(start[:, None] + torch.arange(p, device=y.device))
         centre = start.clamp_min(0).float() + origin_yx[axis] + (min(n, p) - 1) * .5
         centres.append(2 * centre / max(1, sensor_hw[axis] - 1) - 1)

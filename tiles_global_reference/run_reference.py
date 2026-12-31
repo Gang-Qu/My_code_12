@@ -19,8 +19,8 @@ from tiles_global_reference.evaluation import evaluate
 SETTINGS = dict(
     mode='train',  # train / sim / real / both / physics_check
     checkpoint=r'D:\reconstruction\tiles\best.pt',  # 原 Tiles、Joint、DA 或本目录的 .pt
-    pipeline='auto',  # auto / tiles / joint。tiles 可从 Joint 中仅提取局部 DA
-    weights_kind='auto',  # auto / tiles / joint / official / reference
+    pipeline='auto',  # auto / tiles / joint / reference_only。仅小块从头训练时设 reference_only 和 checkpoint=''
+    weights_kind='auto',  # auto / tiles / joint / official / reference / reference_only
     resume=False,  # 仅本目录逐轮权重能恢复优化器，epochs 为目标总轮数
     train_y=r'D:\dataset\train\linear', train_depth=r'D:\dataset\train\depth_gt',
     val_y=r'D:\dataset\val\linear', val_depth=r'D:\dataset\val\depth_gt',
@@ -30,6 +30,9 @@ SETTINGS = dict(
     # 新增共享参考块。仅使用本帧测量和有效测量掩码，推理时固定取样
     use_references=True, compare_without_references=False,
     reference_grid_hw=[8,16], reference_patch_hw=[112,112],
+    # reference_only 每组只训练上面网格采样的小块。以下两项专用于整幅小块重建
+    reference_overlap_hw=None,  # None 为块高、宽各 1/4，也可填 [28,28]
+    reference_inference_batch=64,  # 分批解码，所有小块共享同一组全场特征
     reference_layers=[6,9,12], reference_width=128, reference_heads=4,
     # 旧权重自带 DA 架构。以下 DA 结构参数仅供官方裸权重使用
     encoder='vits', da_model_type='metric', metric_max_depth=20.,
@@ -37,7 +40,7 @@ SETTINGS = dict(
     train_tiles='decoder',  # frozen 仅冻结 Tiles / decoder 微调解码器 / all
     train_joint_head=True, joint_controls=True,  # 仅 Joint 路径
     tile_hw=None, overlap_hw=None,  # None 继承权重中的窗口和重叠
-    batch_size=2,  # 纯 tiles 每组窗口数，配对时为偶数。Joint 由 layout 决定
+    batch_size=2,  # 纯 tiles 每组窗口数，配对时为偶数。Joint 由 layout 决定，小块模式由 reference_grid_hw 决定
     layout='quad',  # Joint 的 quad 或 pair
     tile_micro_batch=2, inference_batch_size=1, train_batches_per_frame=1,
     tile_accum_steps=1, tile_boundary_probability=.25, train_prefetch=True,
